@@ -18,6 +18,26 @@ if (-not $env:LIBCLANG_PATH -and (Test-Path "C:\Program Files\LLVM\bin\libclang.
     $env:LIBCLANG_PATH = "C:\Program Files\LLVM\bin"
 }
 
+# Pre-extract Steinberg ASIO SDK with tar.exe (avoids PowerShell 7 Expand-Archive bug in asio-sys).
+if (-not $env:CPAL_ASIO_DIR) {
+    $SdkExtract = Join-Path $env:TEMP "jam_kyber_asio_sdk"
+    $ExistingHeader = if (Test-Path $SdkExtract) {
+        Get-ChildItem -Path $SdkExtract -Recurse -Filter "asiodrivers.h" | Select-Object -First 1
+    }
+    if (-not $ExistingHeader) {
+        Write-Host "==> Downloading Steinberg ASIO SDK..."
+        $ZipPath = Join-Path $env:TEMP "asiosdk.zip"
+        New-Item -ItemType Directory -Force -Path $SdkExtract | Out-Null
+        curl.exe -fsSL -o $ZipPath "https://www.steinberg.net/asiosdk"
+        tar.exe -xf $ZipPath -C $SdkExtract
+        $ExistingHeader = Get-ChildItem -Path $SdkExtract -Recurse -Filter "asiodrivers.h" | Select-Object -First 1
+    }
+    if ($ExistingHeader) {
+        $env:CPAL_ASIO_DIR = Split-Path -Parent $ExistingHeader.Directory.FullName
+        Write-Host "==> Using CPAL_ASIO_DIR=$env:CPAL_ASIO_DIR"
+    }
+}
+
 Write-Host "==> Building Windows release binary (with ASIO + WASAPI support)..."
 cargo build --release --features asio --bin jam-kyber
 

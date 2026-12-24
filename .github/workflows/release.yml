@@ -49,7 +49,7 @@ jobs:
             libxkbcommon-dev libwayland-dev libgtk-3-dev \
             libx11-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
 
-      - name: Configure LLVM / libclang for Windows ASIO bindings
+      - name: Configure LLVM and Steinberg ASIO SDK for Windows ASIO build
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -59,6 +59,20 @@ jobs:
             choco install llvm --yes --no-progress
             echo "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> $env:GITHUB_ENV
           }
+
+          $ZipPath = Join-Path $env:RUNNER_TEMP "asiosdk.zip"
+          $ExtractDir = Join-Path $env:RUNNER_TEMP "asio_sdk_extract"
+          New-Item -ItemType Directory -Force -Path $ExtractDir | Out-Null
+          curl.exe -fsSL -o $ZipPath "https://www.steinberg.net/asiosdk"
+          tar.exe -xf $ZipPath -C $ExtractDir
+
+          $Header = Get-ChildItem -Path $ExtractDir -Recurse -Filter "asiodrivers.h" | Select-Object -First 1
+          if (-not $Header) {
+            throw "Failed to locate host/asiodrivers.h after extracting Steinberg ASIO SDK"
+          }
+          $SdkRoot = Split-Path -Parent $Header.Directory.FullName
+          Write-Host "Using CPAL_ASIO_DIR=$SdkRoot"
+          echo "CPAL_ASIO_DIR=$SdkRoot" >> $env:GITHUB_ENV
 
       - name: Check formatting & Clippy (macOS / Linux)
         if: runner.os != 'Windows'
