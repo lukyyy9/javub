@@ -1,0 +1,42 @@
+[package]
+name = "jam-kyber"
+version = "0.1.0"
+edition = "2024"
+description = "Ultra-low-latency P2P audio/video jam desktop application built with Rust, Kyber (QUIC), cpal, rtrb, nokhwa, openh264, and eframe/egui (wgpu)."
+
+[dependencies]
+eframe = { version = "0.38", default-features = false, features = [
+    "wgpu",
+    "default_fonts",
+    "x11",
+    "wayland",
+    "accesskit",
+] }
+egui = "0.38"
+kynet = { git = "https://gitlab.com/kyber/core/kymux.git", package = "kynet", features = ["kynet-quinn"] }
+quinn = "0.11"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "io-util", "net"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+igd-next = { version = "0.18", features = ["aio_tokio"] }
+cpal = "0.18"
+rtrb = "0.4"
+nokhwa = { version = "0.10", features = ["input-native"] }
+openh264 = { version = "0.9", features = ["source"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+bytes = "1"
+thiserror = "2"
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging", "tls12"] }
+rand = "0.10"
+
+[features]
+default = []
+asio = ["cpal/asio"]
+jack = ["cpal/jack"]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

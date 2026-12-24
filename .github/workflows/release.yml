@@ -1,0 +1,77 @@
+name: Build & Release Jam Kyber (macOS / Windows / Linux)
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            artifact_name: Jam-Kyber-macOS-arm64
+            artifact_path: jam-kyber/dist/Jam-Kyber-macOS.dmg
+          - os: windows-latest
+            artifact_name: Jam-Kyber-Windows-x64
+            artifact_path: jam-kyber/dist/Jam-Kyber-Windows-x64.zip
+          - os: ubuntu-24.04
+            artifact_name: Jam-Kyber-Linux-x86_64
+            artifact_path: jam-kyber/dist/Jam-Kyber-Linux-x86_64.tar.gz
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Install Linux audio, camera, and GPU build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libasound2-dev libv4l-dev libclang-dev \
+            libxkbcommon-dev libwayland-dev libgtk-3-dev
+
+      - name: Check formatting & Clippy
+        working-directory: jam-kyber
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run unit tests
+        working-directory: jam-kyber
+        run: cargo test --lib
+
+      - name: Bundle macOS (.app + .dmg)
+        if: runner.os == 'macOS'
+        working-directory: jam-kyber
+        run: |
+          chmod +x scripts/bundle-macos.sh
+          ./scripts/bundle-macos.sh
+
+      - name: Bundle Windows (.zip)
+        if: runner.os == 'Windows'
+        working-directory: jam-kyber
+        shell: pwsh
+        run: .\scripts\bundle-windows.ps1
+
+      - name: Bundle Linux (.tar.gz)
+        if: runner.os == 'Linux'
+        working-directory: jam-kyber
+        run: |
+          chmod +x scripts/bundle-linux.sh
+          ./scripts/bundle-linux.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: ${{ matrix.artifact_path }}
