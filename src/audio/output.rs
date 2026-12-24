@@ -22,7 +22,7 @@ use cpal::traits::DeviceTrait;
 use cpal::{Device, SampleFormat, Stream, StreamConfig};
 
 use crate::audio::AudioError;
-use crate::audio::jitter::JitterBuffer;
+use crate::audio::jitter::DriftCompensatedJitter;
 use crate::protocol::{AUDIO_FRAME_SAMPLES, AUDIO_SAMPLE_RATE, AudioFrame, AudioPacket};
 use crate::state::{
     AppSharedState, JITTER_MODE_AUTO, JITTER_MODE_SAFE, JITTER_MODE_TIGHT, MAX_REMOTE_PEERS,
@@ -63,7 +63,7 @@ pub enum AudioOutGarbage {
 pub struct PeerOutputSlot {
     pub peer_id: u16,
     consumer: rtrb::Consumer<AudioPacket>,
-    jitter: JitterBuffer,
+    jitter: DriftCompensatedJitter,
     control: Arc<PeerAudioControl>,
 }
 
@@ -78,7 +78,7 @@ impl PeerOutputSlot {
         Box::new(Self {
             peer_id,
             consumer,
-            jitter: JitterBuffer::new(target),
+            jitter: DriftCompensatedJitter::new(target),
             control,
         })
     }
@@ -278,15 +278,15 @@ impl RtAudioMixer {
                 slot.jitter.push(pkt.seq_num, pkt.payload, pkt.is_muted());
             }
 
-            // Pop exactly 64 samples locked to the DAC hardware clock.
-            let frame = slot.jitter.pop();
+            // Pop exactly 64 drift-compensated samples locked to the DAC hardware clock.
+            let samples = slot.jitter.pop_block_f32();
             let vol = slot.control.volume();
             let muted = slot.control.is_muted();
 
             let mut peak = 0.0f32;
             if !muted && vol > 0.0 {
                 for i in 0..AUDIO_FRAME_SAMPLES {
-                    let s = (frame.samples[i] as f32 / 32768.0) * vol;
+                    let s = samples[i] * vol;
                     let a = s.abs();
                     if a > peak {
                         peak = a;
@@ -305,6 +305,7 @@ impl RtAudioMixer {
                 st.missing_packets,
                 st.buffered_frames,
                 peak.min(1.0),
+                slot.jitter.learned_drift_ppm(),
             );
         }
 
@@ -349,7 +350,7 @@ impl RtAudioMixer {
             }
         }
 
-        // Soft-clipping (`sample.tanh()`) protects musicians' ears when summing 2–4 tracks.
+        // Soft-clipping (`sample.tanh()`) protects musicians' ears when summing 2–8 tracks.
         for i in 0..AUDIO_FRAME_SAMPLES {
             self.mixed_block[i] = mix[i].tanh();
         }

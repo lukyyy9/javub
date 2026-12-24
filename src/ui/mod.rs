@@ -395,7 +395,7 @@ impl JamApp {
                             .color(Color32::from_rgb(90, 210, 255)),
                     );
                     ui.label(
-                        RichText::new("Ultra-low-latency P2P jam sessions for 2–4 musicians")
+                        RichText::new("Ultra-low-latency P2P jam sessions for 2–8 musicians")
                             .size(14.0)
                             .color(Color32::from_rgb(155, 170, 195)),
                     );
@@ -499,7 +499,7 @@ impl JamApp {
                         ui.add_space(6.0);
                         ui.label(
                             RichText::new(
-                                "Hosts the room right inside your app (automatic router UPnP + LAN) and copies an Invite Code for your bandmates.",
+                                "Hosts the room right inside your app (automatic IPv6 + router UPnP + LAN) and copies an authenticated Invite Code for your bandmates.",
                             )
                             .size(11.5)
                             .color(Color32::from_rgb(140, 152, 175)),
@@ -523,7 +523,7 @@ impl JamApp {
                                 egui::TextEdit::singleline(&mut self.invite_input)
                                     .desired_width((card_w - 138.0).max(160.0))
                                     .font(egui::FontId::monospace(13.0))
-                                    .hint_text("Paste JAM-XXXX-... invite code"),
+                                    .hint_text("Paste JAM2-... invite code"),
                             );
                             if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                                 do_join = true;
@@ -569,7 +569,7 @@ impl JamApp {
                                 ui.add(
                                     egui::TextEdit::singleline(&mut self.peer_addr_input)
                                         .desired_width(175.0)
-                                        .hint_text("192.168.1.42:5000"),
+                                        .hint_text("192.168.1.42:5000 or [::1]:5000"),
                                 );
                                 if ui.button("Connect").clicked() {
                                     self.connect_peer_from_input();
@@ -614,11 +614,13 @@ impl JamApp {
         let shareable_invite = self.state.shareable_invite();
         let reachability = self.state.host_reachability();
 
-        // Auto-copy the final Invite Code to clipboard once UPnP + STUN discovery completes!
+        // Auto-copy the final Invite Code to clipboard once UPnP + STUN / IPv6 discovery completes!
         if self.auto_copy_pending
             && matches!(
                 reachability,
-                HostReachability::InternetAndLan | HostReachability::LanOnly
+                HostReachability::InternetAndLan
+                    | HostReachability::InternetIpv6AndLan
+                    | HostReachability::LanOnly
             )
             && let Some(code) = &shareable_invite
         {
@@ -665,7 +667,18 @@ impl JamApp {
                                         .color(Color32::from_rgb(46, 204, 113)),
                                 )
                                 .on_hover_text(
-                                    "Router UPnP port is open -- bandmates can join from Internet or same Wi-Fi.",
+                                    "Router UPnP port is open (IPv4/IPv6) -- bandmates can join from Internet or same Wi-Fi.",
+                                );
+                            }
+                            HostReachability::InternetIpv6AndLan => {
+                                paint_status_dot(ui, Color32::from_rgb(46, 204, 113));
+                                ui.label(
+                                    RichText::new("Internet (IPv6) + LAN")
+                                        .size(11.5)
+                                        .color(Color32::from_rgb(46, 204, 113)),
+                                )
+                                .on_hover_text(
+                                    "Direct global IPv6 is active -- bypasses shared IPv4 / router UPnP limits for Internet jams.",
                                 );
                             }
                             HostReachability::LanOnly => {
@@ -676,7 +689,7 @@ impl JamApp {
                                         .color(Color32::from_rgb(241, 196, 15)),
                                 )
                                 .on_hover_text(
-                                    "Works on same Wi-Fi/LAN. For Internet play, enable UPnP on your router or let a bandmate click Create Jam Room.",
+                                    "Works on same Wi-Fi/LAN. For Internet play, enable IPv6 or UPnP on your router, or let a bandmate click Create Jam Room.",
                                 );
                             }
                             _ => {
@@ -936,7 +949,7 @@ impl JamApp {
 
         // 3. Bottom Mixer Console Dock.
         let dock_h = if self.config.show_advanced_stats {
-            178.0
+            196.0
         } else {
             148.0
         };

@@ -153,7 +153,24 @@ fn kyber_p2p_audio_datagrams_and_video_streams_end_to_end() {
         "Expected audible mixed PCM signal on Peer A, got peak {max_abs_a}"
     );
 
-    // --- 2. Video over Kyber QUIC Unidirectional Streams (OpenH264 640x360) ---
+    // --- 2. Video over Dedicated Isolated QUIC Connection (`kymux-video`, OpenH264 640x360) ---
+    let wait_vconn = Instant::now();
+    while !(peer_on_a
+        .net_stats
+        .dedicated_video_conn
+        .load(Ordering::Relaxed)
+        && peer_on_b
+            .net_stats
+            .dedicated_video_conn
+            .load(Ordering::Relaxed))
+    {
+        assert!(
+            wait_vconn.elapsed() < Duration::from_secs(5),
+            "Dedicated video QUIC connection did not attach on both peers"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
     let mut encoder = create_h264_encoder().expect("create OpenH264 encoder");
     let w = VIDEO_WIDTH as usize;
     let h = VIDEO_HEIGHT as usize;

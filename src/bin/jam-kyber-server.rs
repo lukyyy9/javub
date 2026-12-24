@@ -1,20 +1,18 @@
-//! Standalone lightweight Rendezvous & UDP Relay server for Jam Kyber Room Codes.
+//! Standalone lightweight Dual-Stack (IPv4 + IPv6) Rendezvous & UDP Relay server for Jam Kyber.
 //!
 //! Usage:
 //! `jam-kyber-server --port 4444` (or `PORT=4444 jam-kyber-server`)
 //!
 //! Handles:
-//! - Room Code matchmaking (`GROOVE-42`) for 2–4 musicians
-//! - NAT reflexive public IP:Port discovery (STUN-style)
+//! - Room Code matchmaking (`GROOVE-42`) for 2–8 musicians
+//! - Dual-stack IPv4 + IPv6 NAT reflexive public IP:Port discovery (STUN-style)
 //! - Zero-copy UDP relay fallback when direct hole-punching is blocked by strict NATs
-//!   (all media remains end-to-end TLS 1.3 encrypted over Kyber QUIC).
+//!   (all media remains mutually authenticated & end-to-end TLS 1.3 encrypted over Kyber QUIC).
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-
-use tokio::net::UdpSocket;
 use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
 
+use jam_kyber::network::mux_socket::bind_dual_stack_tokio;
 use jam_kyber::network::signaling::run_rendezvous_server;
 
 #[tokio::main]
@@ -40,8 +38,7 @@ async fn main() -> std::io::Result<()> {
         }
     }
 
-    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
-    let socket = UdpSocket::bind(bind_addr).await?;
+    let socket = bind_dual_stack_tokio(port)?;
     let (_tx, rx) = watch::channel(false);
 
     run_rendezvous_server(socket, rx).await

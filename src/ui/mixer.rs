@@ -94,11 +94,13 @@ fn render_peer_strip(
         .inner_margin(egui::Margin::same(10));
 
     frame.show(ui, |ui| {
-        ui.set_min_width(250.0);
-        ui.set_max_width(280.0);
+        ui.set_min_width(265.0);
+        ui.set_max_width(305.0);
 
         let rtt_ms = peer.net_stats.rtt_ms();
         let relayed = peer.net_stats.is_relayed.load(Ordering::Relaxed);
+        let verified = peer.net_stats.authenticated.load(Ordering::Relaxed);
+        let sep_video = peer.net_stats.dedicated_video_conn.load(Ordering::Relaxed);
         let rtt_color = if rtt_ms < 20.0 {
             Color32::from_rgb(46, 204, 113)
         } else if rtt_ms < 50.0 {
@@ -107,7 +109,7 @@ fn render_peer_strip(
             Color32::from_rgb(231, 76, 60)
         };
 
-        // Header: Musician Name + Latency badge + Disconnect button.
+        // Header: Musician Name + Latency badge + Auth/Relay + Disconnect button.
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(peer.display_name())
@@ -134,6 +136,14 @@ fn render_peer_strip(
                             .color(Color32::from_rgb(241, 196, 15)),
                     )
                     .on_hover_text("Connected via encrypted UDP relay (NAT firewall fallback)");
+                }
+                if verified {
+                    ui.label(
+                        RichText::new("E2E")
+                            .size(10.0)
+                            .color(Color32::from_rgb(46, 204, 113)),
+                    )
+                    .on_hover_text("Mutually authenticated TLS 1.3 + channel-bound room proof");
                 }
                 if rtt_ms > 0.0 {
                     ui.label(
@@ -255,6 +265,8 @@ fn render_peer_strip(
             let underruns = peer.audio_ctrl.underruns();
             let overruns = peer.audio_ctrl.overruns();
             let buffered = peer.audio_ctrl.buffered_frames();
+            let drift_ppm = peer.audio_ctrl.drift_ppm();
+            let tx_drop = peer.net_stats.tx_audio_dropped.load(Ordering::Relaxed);
 
             let loss_color = if loss_pct < 0.5 {
                 Color32::from_rgb(46, 204, 113)
@@ -290,6 +302,33 @@ fn render_peer_strip(
                         .size(10.0)
                         .color(Color32::from_rgb(135, 148, 170)),
                 );
+            });
+
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("Drift:{drift_ppm:+.1}ppm · Drop:{tx_drop}"))
+                        .monospace()
+                        .size(10.0)
+                        .color(Color32::from_rgb(135, 148, 170)),
+                );
+                if sep_video {
+                    ui.label(
+                        RichText::new("· 2xQUIC")
+                            .monospace()
+                            .size(10.0)
+                            .color(Color32::from_rgb(110, 195, 240)),
+                    )
+                    .on_hover_text("Dedicated isolated QUIC connection active for video");
+                }
+                if !verified {
+                    ui.label(
+                        RichText::new("· Unpinned")
+                            .monospace()
+                            .size(10.0)
+                            .color(Color32::from_rgb(241, 196, 15)),
+                    )
+                    .on_hover_text("Direct IP connection without certificate hash pinning");
+                }
             });
         }
     });

@@ -1,16 +1,17 @@
-//! Single-socket UDP Multiplexer for `quinn::AsyncUdpSocket`.
+//! Dual-Stack (IPv4 + IPv6) Single-Socket UDP Multiplexer for `quinn::AsyncUdpSocket`.
 //!
 //! Shares ONE UDP socket simultaneously across:
-//! 1. Direct QUIC traffic (standard RFC 9000 packets, bit `0x40` set)
+//! 1. Direct QUIC traffic (both Audio `kymux` and dedicated Video `kymux-video` connections)
 //! 2. Room Code Signaling / NAT Discovery (`[0x00, b'J', b'K', b'S']`)
 //! 3. Bidirectional UDP Hole-Punching probes (`[0x00, b'J', b'K', b'P']`)
 //! 4. Automatic End-to-End Encrypted UDP Relay fallback (`[0x00, b'J', b'K', b'R']`)
 //!
-//! Because byte 0 of all Jam Kyber control/relay packets is `0x00` (QUIC Fixed Bit `0x40` == 0),
-//! they can never collide with valid QUIC packets.
+//! When bound to `[::]:port` with `IPV6_V6ONLY = false`, a single socket serves BOTH native
+//! IPv6 peers (sidestepping ISP shared-IPv4 / CGNAT restrictions such as Free's port ranges)
+//! AND standard IPv4 peers via transparent IPv4-mapped IPv6 normalization.
 
 use std::io::{self, IoSliceMut};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, RwLock};
@@ -18,6 +19,7 @@ use std::task::{Context, Poll, ready};
 
 use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, UdpPoller};
+use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::ReadBuf;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
@@ -44,25 +46,91 @@ pub fn relay_virtual_addr(peer_id: u16) -> SocketAddr {
     ))
 }
 
-/// Returns `Some(peer_id)` if `addr` is a virtual relay address (`198.18.x.y`).
+/// Returns `Some(peer_id)` if `addr` is a virtual relay address (`198.18.x.y` or `::ffff:198.18.x.y`).
 #[inline]
 pub fn relay_peer_id_from_addr(addr: SocketAddr) -> Option<u16> {
-    match addr.ip() {
-        IpAddr::V4(ip) => {
-            let o = ip.octets();
-            if o[0] == 198 && o[1] == 18 {
-                Some(((o[2] as u16) << 8) | (o[3] as u16))
-            } else {
-                None
-            }
-        }
-        IpAddr::V6(_) => None,
+    let v4 = match addr.ip() {
+        IpAddr::V4(ip) => ip,
+        IpAddr::V6(ip) => ip.to_ipv4_mapped()?,
+    };
+    let o = v4.octets();
+    if o[0] == 198 && o[1] == 18 {
+        Some(((o[2] as u16) << 8) | (o[3] as u16))
+    } else {
+        None
     }
 }
 
 #[inline]
 pub fn is_relay_addr(addr: SocketAddr) -> bool {
     relay_peer_id_from_addr(addr).is_some()
+}
+
+/// Converts IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) back into canonical IPv4 `SocketAddr`.
+#[inline]
+pub fn canonicalize_addr(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V6(v6) => {
+            if let Some(v4) = v6.ip().to_ipv4_mapped() {
+                SocketAddr::V4(SocketAddrV4::new(v4, v6.port()))
+            } else {
+                addr
+            }
+        }
+        SocketAddr::V4(_) => addr,
+    }
+}
+
+/// Adapts a destination `SocketAddr` for sending on a socket whose local family is `is_v6_socket`.
+/// On a dual-stack IPv6 socket (`IPV6_V6ONLY = false`), IPv4 destinations are sent via IPv4-mapped
+/// IPv6 (`::ffff:a.b.c.d`), which works uniformly across macOS, Linux, and Windows.
+#[inline]
+pub fn adapt_addr_for_socket(addr: SocketAddr, is_v6_socket: bool) -> SocketAddr {
+    if is_v6_socket {
+        match addr {
+            SocketAddr::V4(v4) => {
+                SocketAddr::V6(SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0))
+            }
+            SocketAddr::V6(_) => addr,
+        }
+    } else {
+        canonicalize_addr(addr)
+    }
+}
+
+/// Binds a non-blocking `std::net::UdpSocket` with dual-stack (`IPV6_V6ONLY = false`) whenever
+/// `addr` is `[::]:port`.
+pub fn bind_std_udp_socket(addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
+    match addr {
+        SocketAddr::V6(v6) => {
+            let sock = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
+            if v6.ip().is_unspecified() {
+                let _ = sock.set_only_v6(false);
+            }
+            sock.set_nonblocking(true)?;
+            sock.bind(&addr.into())?;
+            Ok(sock.into())
+        }
+        SocketAddr::V4(_) => {
+            let sock = std::net::UdpSocket::bind(addr)?;
+            sock.set_nonblocking(true)?;
+            Ok(sock)
+        }
+    }
+}
+
+/// Binds a dual-stack `[::]:port` Tokio UDP socket (accepting both IPv6 and IPv4), automatically
+/// falling back to `0.0.0.0:port` if IPv6 is unavailable on the host OS.
+pub fn bind_dual_stack_tokio(port: u16) -> io::Result<UdpSocket> {
+    let v6_any = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port);
+    match bind_std_udp_socket(v6_any) {
+        Ok(std_sock) => UdpSocket::from_std(std_sock),
+        Err(_) => {
+            let v4_any = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
+            let std_sock = bind_std_udp_socket(v4_any)?;
+            UdpSocket::from_std(std_sock)
+        }
+    }
 }
 
 /// Deterministic 16-bit hash of a normalized room code for compact 8-byte relay headers.
@@ -82,6 +150,7 @@ pub type SignalDatagram = (SocketAddr, Vec<u8>);
 #[derive(Debug)]
 pub struct MuxUdpSocket {
     io: UdpSocket,
+    is_v6: bool,
     sig_tx: mpsc::Sender<SignalDatagram>,
     relay_server: RwLock<Option<SocketAddr>>,
     active_room_hash: AtomicU16,
@@ -90,15 +159,24 @@ pub struct MuxUdpSocket {
 }
 
 impl MuxUdpSocket {
-    /// Binds a multiplexed IPv4 UDP socket and returns `(socket, signaling_rx)`.
+    /// Binds a multiplexed UDP socket (dual-stack if `[::]:port`) and returns `(socket, signaling_rx)`.
     pub fn bind(addr: SocketAddr) -> io::Result<(Arc<Self>, mpsc::Receiver<SignalDatagram>)> {
-        let std_sock = std::net::UdpSocket::bind(addr)?;
-        std_sock.set_nonblocking(true)?;
+        let std_sock = match bind_std_udp_socket(addr) {
+            Ok(s) => s,
+            Err(e) if addr.is_ipv6() && addr.ip().is_unspecified() => {
+                // Graceful fallback to IPv4 if OS has IPv6 disabled.
+                let fallback = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), addr.port());
+                bind_std_udp_socket(fallback).map_err(|_| e)?
+            }
+            Err(e) => return Err(e),
+        };
+        let local = std_sock.local_addr()?;
         let io = UdpSocket::from_std(std_sock)?;
         let (sig_tx, sig_rx) = mpsc::channel(128);
         Ok((
             Arc::new(Self {
                 io,
+                is_v6: local.is_ipv6(),
                 sig_tx,
                 relay_server: RwLock::new(None),
                 active_room_hash: AtomicU16::new(0),
@@ -112,10 +190,14 @@ impl MuxUdpSocket {
         self.io.local_addr()
     }
 
+    pub fn is_dual_stack_v6(&self) -> bool {
+        self.is_v6
+    }
+
     /// Configures the active Rendezvous/Relay server address and current room hash.
     pub fn set_relay_context(&self, server: Option<SocketAddr>, room_code: Option<&str>) {
         if let Ok(mut g) = self.relay_server.write() {
-            *g = server;
+            *g = server.map(canonicalize_addr);
         }
         let hash = room_code.map(room_code_hash).unwrap_or(0);
         self.active_room_hash.store(hash, Ordering::Relaxed);
@@ -132,7 +214,8 @@ impl MuxUdpSocket {
         let mut buf = Vec::with_capacity(4 + json_payload.len());
         buf.extend_from_slice(&SIG_MAGIC);
         buf.extend_from_slice(json_payload);
-        self.io.send_to(&buf, server).await?;
+        let target = adapt_addr_for_socket(server, self.is_v6);
+        self.io.send_to(&buf, target).await?;
         Ok(())
     }
 
@@ -141,7 +224,8 @@ impl MuxUdpSocket {
         let mut buf = [0u8; 6];
         buf[0..4].copy_from_slice(&PUNCH_MAGIC);
         buf[4..6].copy_from_slice(&local_peer_id.to_le_bytes());
-        self.io.send_to(&buf, target).await?;
+        let adapted = adapt_addr_for_socket(target, self.is_v6);
+        self.io.send_to(&buf, adapted).await?;
         Ok(())
     }
 }
@@ -183,8 +267,9 @@ impl AsyncUdpSocket for MuxUdpSocket {
             stack_buf[6..8].copy_from_slice(&dest_peer_id.to_le_bytes());
             stack_buf[RELAY_HEADER_LEN..RELAY_HEADER_LEN + payload.len()].copy_from_slice(payload);
 
+            let adapted_srv = adapt_addr_for_socket(server, self.is_v6);
             self.io
-                .try_send_to(&stack_buf[..RELAY_HEADER_LEN + payload.len()], server)?;
+                .try_send_to(&stack_buf[..RELAY_HEADER_LEN + payload.len()], adapted_srv)?;
             return Ok(());
         }
 
@@ -193,8 +278,8 @@ impl AsyncUdpSocket for MuxUdpSocket {
             return Ok(());
         }
 
-        self.io
-            .try_send_to(transmit.contents, transmit.destination)?;
+        let target = adapt_addr_for_socket(transmit.destination, self.is_v6);
+        self.io.try_send_to(transmit.contents, target)?;
         Ok(())
     }
 
@@ -211,7 +296,8 @@ impl AsyncUdpSocket for MuxUdpSocket {
         loop {
             let buf: &mut [u8] = &mut bufs[0];
             let mut read_buf = ReadBuf::new(buf);
-            let from = ready!(self.io.poll_recv_from(cx, &mut read_buf))?;
+            let raw_from = ready!(self.io.poll_recv_from(cx, &mut read_buf))?;
+            let from = canonicalize_addr(raw_from);
             let n = read_buf.filled().len();
             if n == 0 {
                 continue;

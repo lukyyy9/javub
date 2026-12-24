@@ -1,17 +1,20 @@
-//! P2P Full Mesh connection manager over Kyber QUIC (`kynet`) + Room Code Rendezvous,
-//! UDP Hole-Punching, Automatic Relay Fallback, and PeerHello Identity Exchange.
+//! P2P Full Mesh connection manager over Kyber QUIC (`kynet`) + Dual-Stack (IPv4 + IPv6)
+//! Room Signaling, UDP Hole-Punching, Automatic Relay Fallback, Dedicated Video QUIC Connection,
+//! Non-Blocking Per-Peer Audio Fanout, and Mutual Cryptographic Peer Authentication.
 //!
-//! - **Audio TX**: Reads `AudioFrame` from RT `rtrb::Consumer`, packs 140-byte Little-Endian
-//!   `AudioPacket`, broadcasts via unreliable **QUIC Datagrams** to all connected peers.
-//! - **Audio RX**: Receives QUIC Datagrams, parses `AudioPacket`, pushes into each peer's
-//!   RT-safe `rtrb::Producer<AudioPacket>` consumed by `audio_out`'s Jitter Buffer.
-//! - **Video TX/RX**: Best-effort H.264 frames transmitted on dedicated **QUIC Unidirectional
-//!   Streams** (strictly isolated from audio datagrams; bounded drop-on-congestion queues).
-//! - **Control / PeerHello**: Musician name & instrument exchanged once over a **QUIC
-//!   Bidirectional Stream** so friends see `"Alex · Bass"` instead of raw IP addresses.
+//! - **Audio TX**: Dedicated non-blocking fanout (zero `.await` per peer in fanout loop; each peer
+//!   owns a bounded capacity-2 channel & independent send task). Uses primary `kymux` QUIC
+//!   connection with tight `datagram_send_buffer_size = 840 B` so audio never queues behind CWND.
+//! - **Audio RX**: Receives QUIC Datagrams on `kymux`, verifies peer authentication gate, parses
+//!   140-byte `AudioPacket`, pushes into each peer's lock-free `rtrb::Producer<AudioPacket>`.
+//! - **Video TX/RX**: Runs on a **separate, dedicated QUIC connection** (`kymux-video`) over the
+//!   exact same UDP socket so video congestion control / packet loss NEVER shrinks audio's window.
+//! - **Mutual Auth**: Both sides present X.509 certificates (mTLS), pin SHA-256 fingerprints when
+//!   known, and verify a channel-bound HMAC-SHA256 over `(sender_cert || receiver_cert)` keyed by
+//!   the out-of-band `room_secret` inside `PeerHello` and `VideoBind`.
 
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -26,13 +29,18 @@ use tracing::{debug, error, info, warn};
 
 use crate::audio::output::{AudioOutCommand, AudioOutRouter};
 use crate::config::normalize_room_code;
-use crate::network::KyberP2pEndpoint;
-use crate::network::invite::{JamInvite, UpnpMappingGuard, setup_host_nat};
+use crate::network::invite::{
+    JamInvite, UpnpMappingGuard, derive_fallback_secret, is_global_unicast_ipv6, setup_host_nat,
+};
 use crate::network::mux_socket::{
-    MuxUdpSocket, is_relay_addr, relay_peer_id_from_addr, relay_virtual_addr,
+    MuxUdpSocket, bind_dual_stack_tokio, is_relay_addr, relay_peer_id_from_addr, relay_virtual_addr,
 };
 use crate::network::signaling::{
     RoomPeerInfo, SignalMessage, discover_lan_addrs, run_rendezvous_server,
+};
+use crate::network::{
+    KYMUX_VIDEO_ALPN, KyberP2pEndpoint, compute_peer_auth_tag, encode_hex_32,
+    extract_peer_cert_sha256, negotiated_alpn, parse_hex_32, verify_peer_auth_tag,
 };
 use crate::protocol::{AUDIO_PACKET_SIZE, AudioFrame, AudioPacket, VIDEO_HEADER_SIZE, VideoHeader};
 use crate::state::{AppSharedState, HostReachability, PeerHandle};
@@ -42,18 +50,34 @@ use crate::video::decode::VideoDecoderHandle;
 /// Bounded capacity of the per-peer RT audio packet ring buffer (`rtrb`).
 const PEER_AUDIO_RING_CAPACITY: usize = 64;
 
+/// Bounded per-peer non-blocking audio TX queue (2 frames = 2.66 ms max; drops stale frames).
+const PEER_AUDIO_TX_CAPACITY: usize = 2;
+
 /// Bounded capacity for encoded video frames arriving from capture thread (spec: size 2).
 pub const VIDEO_TX_CHANNEL_CAPACITY: usize = 2;
 
 /// Direct P2P QUIC handshake timeout before automatically falling back to UDP Relay.
 const DIRECT_CONNECT_TIMEOUT: Duration = Duration::from_millis(2200);
 
-/// Lightweight musician metadata exchanged over a QUIC bidirectional stream upon connect.
+/// Maximum time allowed for mutual `PeerHello` authentication before rejecting an unverified peer.
+const PEER_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Musician identity + channel-bound HMAC authentication exchanged over the primary `kymux` bi-stream.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct PeerHello {
     peer_id: u16,
     name: String,
     instrument: String,
+    #[serde(default)]
+    auth_tag: Option<String>,
+}
+
+/// Control header sent once on the dedicated `kymux-video` QUIC connection to bind it to its peer.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct VideoBind {
+    peer_id: u16,
+    #[serde(default)]
+    auth_tag: Option<String>,
 }
 
 /// Commands sent from UI/controller to the P2P mesh actor.
@@ -69,17 +93,19 @@ pub enum MeshCommand {
     DisconnectPeer {
         peer_id: u16,
     },
-    /// 1-click self-hosted Jam Room: starts embedded Rendezvous + UDP Relay inside the app,
-    /// opens router UDP ports via UPnP, discovers public IP via STUN, and generates a single
-    /// self-contained `JAM-...` invite code.
+    /// 1-click self-hosted Jam Room: starts embedded dual-stack Rendezvous + UDP Relay inside the app,
+    /// opens router UDP ports via UPnP, discovers public IPv4 + global IPv6, and generates a single
+    /// self-contained `JAM2-...` invite code carrying a fresh 64-bit room auth secret.
     CreateHostedRoom {
         /// Preferred UDP port for the embedded Rendezvous server (0 = ephemeral, 4444 = default).
         preferred_port: u16,
         /// Skips external UPnP/STUN network probes (used in fast offline localhost tests).
         local_only: bool,
+        /// In `local_only` mode, bind `[::1]` instead of `127.0.0.1` to test IPv6 invite flow.
+        local_ipv6: bool,
     },
-    /// Joins either a self-contained `JAM-...` invite code (racing LAN + Public IP) or falls back
-    /// to a short room code on an optional external server.
+    /// Joins either a self-contained `JAM2-...` / `JAM-...` invite code (racing LAN + IPv6 + IPv4)
+    /// or falls back to a short room code on an optional external server.
     JoinInviteCode {
         invite_or_room: String,
         fallback_server: Option<String>,
@@ -87,6 +113,8 @@ pub enum MeshCommand {
     JoinRoom {
         server_addr: String,
         room_code: String,
+        /// Optional explicit room secret override (used in auth rejection tests).
+        room_secret_override: Option<[u8; 8]>,
     },
     LeaveRoom,
     /// Test helper: blocks direct non-relayed QUIC packets to exercise automatic relay fallback.
@@ -96,8 +124,11 @@ pub enum MeshCommand {
 
 struct ActivePeerEntry {
     conn: Connection,
+    remote_cert_sha256: Option<[u8; 32]>,
     handle: Arc<PeerHandle>,
+    audio_tx: mpsc::Sender<Bytes>,
     video_tx: mpsc::Sender<EncodedVideoFrame>,
+    video_conn_tx: watch::Sender<Option<Connection>>,
     cancel_tx: watch::Sender<bool>,
     _decoder: VideoDecoderHandle,
 }
@@ -109,8 +140,9 @@ pub struct MeshController {
 }
 
 impl MeshController {
+    /// Starts the local QUIC endpoint on dual-stack `[::]:port` (falls back to `0.0.0.0:port`).
     pub fn start_server(&self, port: u16) {
-        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
+        let addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port);
         let _ = self.cmd_tx.send(MeshCommand::StartServer { addr });
     }
 
@@ -132,6 +164,7 @@ impl MeshController {
         let _ = self.cmd_tx.send(MeshCommand::CreateHostedRoom {
             preferred_port: 4444,
             local_only: false,
+            local_ipv6: false,
         });
     }
 
@@ -139,6 +172,15 @@ impl MeshController {
         let _ = self.cmd_tx.send(MeshCommand::CreateHostedRoom {
             preferred_port: 0,
             local_only: true,
+            local_ipv6: false,
+        });
+    }
+
+    pub fn create_hosted_room_ipv6_local_test(&self) {
+        let _ = self.cmd_tx.send(MeshCommand::CreateHostedRoom {
+            preferred_port: 0,
+            local_only: true,
+            local_ipv6: true,
         });
     }
 
@@ -157,6 +199,20 @@ impl MeshController {
         let _ = self.cmd_tx.send(MeshCommand::JoinRoom {
             server_addr: server_addr.into(),
             room_code: room_code.into(),
+            room_secret_override: None,
+        });
+    }
+
+    pub fn join_room_with_secret(
+        &self,
+        server_addr: impl Into<String>,
+        room_code: impl Into<String>,
+        secret: [u8; 8],
+    ) {
+        let _ = self.cmd_tx.send(MeshCommand::JoinRoom {
+            server_addr: server_addr.into(),
+            room_code: room_code.into(),
+            room_secret_override: Some(secret),
         });
     }
 
@@ -256,7 +312,8 @@ pub fn spawn_mesh(
     //    into the async QUIC datagram broadcaster (zero locks on the cpal audio capture thread).
     let audio_bridge = AudioTxBridgeHandle::start(state.clone(), audio_in_rx, audio_bcast_tx);
 
-    // 2. Priority Audio TX fanout task: sends 140-byte QUIC Datagrams to every active peer.
+    // 2. Non-blocking Audio TX fanout task: pure synchronous `try_send` to every peer's
+    //    independent Audio TX worker (one slow/stalled peer can NEVER stall any other peer).
     rt.spawn(run_audio_tx_fanout(active_peers.clone(), audio_bcast_rx));
 
     // 3. Best-effort Video TX fanout task: distributes H.264 frames via non-blocking `try_send`.
@@ -317,22 +374,25 @@ fn spawn_audio_tx_bridge(
         .ok()
 }
 
+/// Strictly non-blocking Audio TX fanout: ZERO `.await` per peer.
+/// Each peer owns an independent bounded channel (capacity 2) and send task so a stalled or slow
+/// peer simply drops stale frames instead of stalling the other musicians in the mesh.
 async fn run_audio_tx_fanout(
     active_peers: Arc<RwLock<HashMap<u16, ActivePeerEntry>>>,
     mut audio_bcast_rx: mpsc::Receiver<Bytes>,
 ) {
     while let Some(datagram) = audio_bcast_rx.recv().await {
-        let targets: Vec<(Connection, Arc<crate::state::PeerNetworkStats>)> = {
+        let targets: Vec<(mpsc::Sender<Bytes>, Arc<crate::state::PeerNetworkStats>)> = {
             let guard = active_peers.read().unwrap_or_else(|e| e.into_inner());
             guard
                 .values()
-                .map(|p| (p.conn.clone(), p.handle.net_stats.clone()))
+                .map(|p| (p.audio_tx.clone(), p.handle.net_stats.clone()))
                 .collect()
         };
 
-        for (conn, stats) in targets {
-            if conn.send_datagram(datagram.clone()).await.is_ok() {
-                stats.tx_audio_packets.fetch_add(1, Ordering::Relaxed);
+        for (tx, stats) in targets {
+            if tx.try_send(datagram.clone()).is_err() {
+                stats.tx_audio_dropped.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
@@ -388,11 +448,13 @@ async fn run_mesh_coordinator(
     let mut room_session: Option<ActiveRoomSession> = None;
     let mut hosted_server: Option<ActiveHostedServer> = None;
 
-    // Shared map of known RoomPeerInfo by remote `peer_id` for immediate naming on incoming accept.
+    // Shared map of known RoomPeerInfo by remote `peer_id` for immediate naming/cert lookup.
     let room_directory: Arc<RwLock<HashMap<u16, RoomPeerInfo>>> =
         Arc::new(RwLock::new(HashMap::new()));
     // In-flight dialing set to avoid spawning duplicate connection attempts to the same remote peer.
     let dialing_peers: Arc<RwLock<HashSet<u16>>> = Arc::new(RwLock::new(HashSet::new()));
+    // Out-of-band cryptographic secret for the active room (never sent to any signaling server).
+    let active_room_secret: Arc<RwLock<Option<[u8; 8]>>> = Arc::new(RwLock::new(None));
 
     while let Some(cmd) = cmd_rx.recv().await {
         match cmd {
@@ -412,18 +474,28 @@ async fn run_mesh_coordinator(
 
                         state.listen_port.store(bound_port, Ordering::Relaxed);
                         state.server_running.store(true, Ordering::Relaxed);
-                        state.set_status(format!("Ready on QUIC :{}", bound_port));
+                        state.set_status(format!(
+                            "Ready on QUIC :{}{}",
+                            bound_port,
+                            if p2p_node.mux_socket.is_dual_stack_v6() {
+                                " (IPv4+IPv6)"
+                            } else {
+                                ""
+                            }
+                        ));
 
                         let (tx_cancel, mut rx_cancel) = watch::channel(false);
                         server_cancel = Some(tx_cancel);
 
-                        // Spawn incoming QUIC accept loop on the unified single-socket endpoint.
+                        // Spawn incoming QUIC accept loop (dispatches `kymux` audio vs `kymux-video`).
                         let rt_accept = rt.clone();
                         let state_accept = state.clone();
                         let router_accept = audio_out_router.clone();
                         let peers_accept = active_peers.clone();
                         let next_id_accept = next_slot_id.clone();
                         let dir_accept = room_directory.clone();
+                        let secret_accept = active_room_secret.clone();
+                        let p2p_accept = p2p_node.clone();
                         let ep_accept = p2p_node.endpoint.clone();
 
                         rt.spawn(async move {
@@ -446,16 +518,36 @@ async fn run_mesh_coordinator(
                                         let pe_c = peers_accept.clone();
                                         let ni_c = next_id_accept.clone();
                                         let dir_c = dir_accept.clone();
+                                        let sec_c = secret_accept.clone();
+                                        let local_cert_fp = p2p_accept.cert_sha256();
 
                                         rt_accept.spawn(async move {
                                             match inc.await {
                                                 Ok(quinn_conn) => {
+                                                    let alpn = negotiated_alpn(&quinn_conn);
+                                                    let remote_cert_fp = extract_peer_cert_sha256(&quinn_conn);
+                                                    let conn = Connection::from(quinn_conn);
+
+                                                    // Dedicated Video QUIC connection (`kymux-video`)!
+                                                    if alpn.as_deref() == Some(KYMUX_VIDEO_ALPN) {
+                                                        handle_incoming_video_connection(
+                                                            conn,
+                                                            remote_cert_fp,
+                                                            local_cert_fp,
+                                                            sec_c,
+                                                            pe_c,
+                                                        )
+                                                        .await;
+                                                        return;
+                                                    }
+
+                                                    // Primary Audio+Control QUIC connection (`kymux`).
                                                     let relayed = is_relay_addr(remote_addr);
                                                     let relay_pid = relay_peer_id_from_addr(remote_addr);
                                                     let known_info = relay_pid.and_then(|pid| {
                                                         dir_c.read().ok().and_then(|d| d.get(&pid).cloned())
                                                     });
-                                                    let conn = Connection::from(quinn_conn);
+                                                    let room_secret = sec_c.read().ok().and_then(|g| *g);
                                                     register_peer_connection(
                                                         rt_c,
                                                         st_c,
@@ -467,6 +559,10 @@ async fn run_mesh_coordinator(
                                                         "Incoming Peer".to_string(),
                                                         known_info,
                                                         relayed,
+                                                        local_cert_fp,
+                                                        remote_cert_fp,
+                                                        room_secret,
+                                                        false,
                                                     );
                                                 }
                                                 Err(e) => {
@@ -493,30 +589,63 @@ async fn run_mesh_coordinator(
                     state.set_status("Start local QUIC endpoint before connecting");
                     continue;
                 };
+                let expected_fp = match cert_hash
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(h) => match parse_hex_32(h) {
+                        Some(fp) => Some(fp),
+                        None => {
+                            state.set_status(
+                                "Invalid SHA-256 certificate hash (expected 64 hex chars)",
+                            );
+                            continue;
+                        }
+                    },
+                    None => None,
+                };
+
                 state.set_status(format!("Connecting to {addr}..."));
                 let rt_c = rt.clone();
                 let state_c = state.clone();
                 let router_c = audio_out_router.clone();
                 let peers_c = active_peers.clone();
                 let next_id_c = next_slot_id.clone();
+                let room_secret = active_room_secret.read().ok().and_then(|g| *g);
 
                 rt.spawn(async move {
-                    match p2p.connect_peer(addr, cert_hash.as_deref()).await {
-                        Ok(conn) => {
+                    match p2p.connect_audio_peer(addr, expected_fp).await {
+                        Ok((conn, remote_cert_fp)) => {
                             let label = addr.to_string();
                             let relayed = is_relay_addr(addr);
-                            register_peer_connection(
-                                rt_c,
+                            let local_cert_fp = p2p.cert_sha256();
+                            let slot_id = register_peer_connection(
+                                rt_c.clone(),
                                 state_c.clone(),
                                 router_c,
-                                peers_c,
+                                peers_c.clone(),
                                 next_id_c,
                                 conn,
                                 addr,
                                 label,
                                 None,
                                 relayed,
+                                local_cert_fp,
+                                remote_cert_fp,
+                                room_secret,
+                                expected_fp.is_some(),
                             );
+                            // Open the separate dedicated Video QUIC connection (`kymux-video`).
+                            rt_c.spawn(dial_and_attach_video_connection(
+                                p2p,
+                                peers_c,
+                                slot_id,
+                                state_c.local_peer_id,
+                                addr,
+                                expected_fp.or(remote_cert_fp),
+                                room_secret,
+                            ));
                             state_c.set_status(format!("Connected to {addr}"));
                         }
                         Err(e) => {
@@ -530,9 +659,10 @@ async fn run_mesh_coordinator(
             MeshCommand::CreateHostedRoom {
                 preferred_port,
                 local_only,
+                local_ipv6,
             } => {
                 if let Some(prev) = room_session.take() {
-                    leave_active_room(&prev, node.as_ref(), &state).await;
+                    leave_active_room(&prev, node.as_ref(), &state, &active_room_secret).await;
                 }
                 if let Some(prev_host) = hosted_server.take() {
                     stop_hosted_server(prev_host, &state).await;
@@ -544,25 +674,32 @@ async fn run_mesh_coordinator(
                     continue;
                 };
 
-                // Bind embedded Rendezvous & Relay UDP socket inside this app (zero external server!).
-                let bind_ip = if local_only {
-                    Ipv4Addr::LOCALHOST
+                // Bind embedded Rendezvous & Relay UDP socket inside this app (dual-stack IPv4+IPv6!).
+                let sock = if local_only {
+                    let bind_ip = if local_ipv6 {
+                        IpAddr::V6(Ipv6Addr::LOCALHOST)
+                    } else {
+                        IpAddr::V4(Ipv4Addr::LOCALHOST)
+                    };
+                    match tokio::net::UdpSocket::bind(SocketAddr::new(bind_ip, preferred_port))
+                        .await
+                    {
+                        Ok(s) => s,
+                        Err(e) => {
+                            state.set_status(format!("Failed to start room host: {e}"));
+                            continue;
+                        }
+                    }
                 } else {
-                    Ipv4Addr::UNSPECIFIED
-                };
-                let preferred = SocketAddr::new(IpAddr::V4(bind_ip), preferred_port);
-                let sock = match tokio::net::UdpSocket::bind(preferred).await {
-                    Ok(s) => s,
-                    Err(_) => {
-                        match tokio::net::UdpSocket::bind(SocketAddr::new(IpAddr::V4(bind_ip), 0))
-                            .await
-                        {
+                    match bind_dual_stack_tokio(preferred_port) {
+                        Ok(s) => s,
+                        Err(_) => match bind_dual_stack_tokio(0) {
                             Ok(s) => s,
                             Err(e) => {
                                 state.set_status(format!("Failed to start room host: {e}"));
                                 continue;
                             }
-                        }
+                        },
                     }
                 };
 
@@ -579,6 +716,11 @@ async fn run_mesh_coordinator(
                 });
 
                 let pin = rand::random::<u16>().max(1);
+                let room_secret: [u8; 8] = rand::random();
+                if let Ok(mut g) = active_room_secret.write() {
+                    *g = Some(room_secret);
+                }
+
                 let lan_ip = discover_lan_addrs(rdv_port)
                     .into_iter()
                     .find_map(|a| match a.ip() {
@@ -587,52 +729,89 @@ async fn run_mesh_coordinator(
                     })
                     .unwrap_or(Ipv4Addr::LOCALHOST);
 
-                let local_rdv = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), rdv_port);
-                let initial_invite = JamInvite::new(
-                    if local_only {
-                        Ipv4Addr::LOCALHOST
-                    } else {
-                        Ipv4Addr::UNSPECIFIED
-                    },
-                    rdv_port,
-                    if local_only {
-                        Ipv4Addr::LOCALHOST
-                    } else {
-                        lan_ip
-                    },
-                    pin,
-                );
+                let local_rdv = if local_only && local_ipv6 {
+                    SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), rdv_port)
+                } else {
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), rdv_port)
+                };
+
+                let initial_invite = if local_only && local_ipv6 {
+                    JamInvite::new_dual_stack(
+                        None,
+                        rdv_port,
+                        None,
+                        rdv_port,
+                        Some(Ipv6Addr::LOCALHOST),
+                        pin,
+                        room_secret,
+                    )
+                } else if local_only {
+                    JamInvite::new_dual_stack(
+                        Some(Ipv4Addr::LOCALHOST),
+                        rdv_port,
+                        Some(Ipv4Addr::LOCALHOST),
+                        rdv_port,
+                        None,
+                        pin,
+                        room_secret,
+                    )
+                } else {
+                    JamInvite::new_dual_stack(
+                        None,
+                        rdv_port,
+                        Some(lan_ip),
+                        rdv_port,
+                        None,
+                        pin,
+                        room_secret,
+                    )
+                };
                 let room_code = initial_invite.room_code();
 
                 if local_only {
                     state.set_shareable_invite(Some(initial_invite.encode()));
-                    state.set_host_reachability(HostReachability::LanOnly);
+                    state.set_host_reachability(if local_ipv6 {
+                        HostReachability::InternetIpv6AndLan
+                    } else {
+                        HostReachability::LanOnly
+                    });
                 } else {
                     state.set_shareable_invite(Some(initial_invite.encode()));
                     state.set_host_reachability(HostReachability::SettingUp);
-                    state.set_status("Opening router port (UPnP) & discovering public IP...");
+                    state.set_status("Opening router port (UPnP) & discovering IPv4 / IPv6...");
 
-                    // Non-blocking UPnP port forwarding + STUN public IP discovery!
+                    // Non-blocking UPnP + IPv4 STUN + Global IPv6 discovery!
                     let state_nat = state.clone();
                     let quic_port = p2p.local_addr.port();
                     let guard_slot = upnp_guard;
                     rt.spawn(async move {
                         let res = setup_host_nat(lan_ip, rdv_port, quic_port).await;
-                        let final_invite = JamInvite::new(
-                            res.public_ip.unwrap_or(Ipv4Addr::UNSPECIFIED),
+                        let final_invite = JamInvite::new_dual_stack(
+                            res.public_ip,
                             res.external_rendezvous_port,
-                            lan_ip,
+                            Some(lan_ip),
+                            rdv_port,
+                            res.public_ipv6,
                             pin,
+                            room_secret,
                         );
                         state_nat.set_shareable_invite(Some(final_invite.encode()));
                         if res.upnp_open && res.public_ip.is_some() {
                             state_nat.set_host_reachability(HostReachability::InternetAndLan);
-                            state_nat.set_status("Room ready for Internet & LAN (UPnP open)");
+                            if res.public_ipv6.is_some() {
+                                state_nat.set_status(
+                                    "Room ready for Internet (IPv4+IPv6) & LAN (UPnP open)",
+                                );
+                            } else {
+                                state_nat.set_status("Room ready for Internet & LAN (UPnP open)");
+                            }
+                        } else if res.public_ipv6.is_some() {
+                            state_nat.set_host_reachability(HostReachability::InternetIpv6AndLan);
+                            state_nat.set_status("Room ready for Internet (Direct IPv6) & LAN");
                         } else {
                             state_nat.set_host_reachability(HostReachability::LanOnly);
-                            state_nat.set_status(
-                                "Room ready on LAN (router UPnP off — works on same Wi-Fi)",
-                            );
+                            state_nat
+                                .set_status("Room ready on LAN (router UPnP off, no global IPv6)");
                         }
                         if let Some(g) = res.guard {
                             let mut slot = guard_slot.lock().await;
@@ -651,6 +830,7 @@ async fn run_mesh_coordinator(
                     next_slot_id.clone(),
                     room_directory.clone(),
                     dialing_peers.clone(),
+                    active_room_secret.clone(),
                     vec![local_rdv],
                     room_code,
                 ));
@@ -661,7 +841,7 @@ async fn run_mesh_coordinator(
                 fallback_server,
             } => {
                 if let Some(prev) = room_session.take() {
-                    leave_active_room(&prev, node.as_ref(), &state).await;
+                    leave_active_room(&prev, node.as_ref(), &state, &active_room_secret).await;
                 }
                 if let Some(prev_host) = hosted_server.take() {
                     stop_hosted_server(prev_host, &state).await;
@@ -673,10 +853,18 @@ async fn run_mesh_coordinator(
                 };
 
                 if let Some(invite) = JamInvite::decode(&invite_or_room) {
-                    let candidates = invite.candidate_server_addrs();
+                    let is_v6 = p2p.mux_socket.is_dual_stack_v6();
+                    let candidates: Vec<SocketAddr> = invite
+                        .candidate_server_addrs()
+                        .into_iter()
+                        .filter(|a| is_v6 || a.is_ipv4())
+                        .collect();
                     if candidates.is_empty() {
                         state.set_status("Invite code contains no reachable address");
                         continue;
+                    }
+                    if let Ok(mut g) = active_room_secret.write() {
+                        *g = Some(invite.room_secret);
                     }
                     state.set_shareable_invite(Some(invite.encode()));
                     state.set_host_reachability(HostReachability::NotHosting);
@@ -690,6 +878,7 @@ async fn run_mesh_coordinator(
                         next_slot_id.clone(),
                         room_directory.clone(),
                         dialing_peers.clone(),
+                        active_room_secret.clone(),
                         candidates,
                         invite.room_code(),
                     ));
@@ -698,7 +887,7 @@ async fn run_mesh_coordinator(
                     let code = normalize_room_code(&invite_or_room);
                     let Some(srv) = fallback_server.filter(|s| !s.trim().is_empty()) else {
                         state.set_status(
-                            "Invalid invite code (expected JAM-XXXX-... or configure a Room Server)",
+                            "Invalid invite code (expected JAM2-... or configure a Room Server)",
                         );
                         continue;
                     };
@@ -706,14 +895,15 @@ async fn run_mesh_coordinator(
                         state.set_status("Enter a valid Invite or Room Code");
                         continue;
                     }
-                    let resolved = match tokio::net::lookup_host(&srv).await {
-                        Ok(mut addrs) => addrs.find(|a| a.is_ipv4()),
-                        Err(_) => None,
-                    };
-                    let Some(srv_addr) = resolved else {
+                    let candidates =
+                        resolve_server_candidates(&srv, p2p.mux_socket.is_dual_stack_v6()).await;
+                    if candidates.is_empty() {
                         state.set_status(format!("Cannot resolve room server: {srv}"));
                         continue;
-                    };
+                    }
+                    if let Ok(mut g) = active_room_secret.write() {
+                        *g = Some(derive_fallback_secret(&code));
+                    }
                     state.set_shareable_invite(Some(code.clone()));
                     state.set_host_reachability(HostReachability::NotHosting);
                     state.set_status(format!("Joining room {code}..."));
@@ -726,7 +916,8 @@ async fn run_mesh_coordinator(
                         next_slot_id.clone(),
                         room_directory.clone(),
                         dialing_peers.clone(),
-                        vec![srv_addr],
+                        active_room_secret.clone(),
+                        candidates,
                         code,
                     ));
                 }
@@ -735,9 +926,10 @@ async fn run_mesh_coordinator(
             MeshCommand::JoinRoom {
                 server_addr,
                 room_code,
+                room_secret_override,
             } => {
                 if let Some(prev) = room_session.take() {
-                    leave_active_room(&prev, node.as_ref(), &state).await;
+                    leave_active_room(&prev, node.as_ref(), &state, &active_room_secret).await;
                 }
                 if let Some(prev_host) = hosted_server.take() {
                     stop_hosted_server(prev_host, &state).await;
@@ -754,14 +946,18 @@ async fn run_mesh_coordinator(
                     continue;
                 };
 
-                let resolved_server = match tokio::net::lookup_host(&server_addr).await {
-                    Ok(mut addrs) => addrs.find(|a| a.is_ipv4()),
-                    Err(_) => None,
-                };
-                let Some(srv_addr) = resolved_server else {
+                let candidates =
+                    resolve_server_candidates(&server_addr, p2p.mux_socket.is_dual_stack_v6())
+                        .await;
+                if candidates.is_empty() {
                     state.set_status(format!("Cannot resolve room server: {server_addr}"));
                     continue;
-                };
+                }
+
+                let secret = room_secret_override.unwrap_or_else(|| derive_fallback_secret(&code));
+                if let Ok(mut g) = active_room_secret.write() {
+                    *g = Some(secret);
+                }
 
                 state.set_shareable_invite(Some(code.clone()));
                 state.set_host_reachability(HostReachability::NotHosting);
@@ -776,14 +972,15 @@ async fn run_mesh_coordinator(
                     next_slot_id.clone(),
                     room_directory.clone(),
                     dialing_peers.clone(),
-                    vec![srv_addr],
+                    active_room_secret.clone(),
+                    candidates,
                     code,
                 ));
             }
 
             MeshCommand::LeaveRoom => {
                 if let Some(prev) = room_session.take() {
-                    leave_active_room(&prev, node.as_ref(), &state).await;
+                    leave_active_room(&prev, node.as_ref(), &state, &active_room_secret).await;
                 }
                 if let Some(prev_host) = hosted_server.take() {
                     stop_hosted_server(prev_host, &state).await;
@@ -811,7 +1008,7 @@ async fn run_mesh_coordinator(
 
             MeshCommand::Shutdown => {
                 if let Some(prev) = room_session.take() {
-                    leave_active_room(&prev, node.as_ref(), &state).await;
+                    leave_active_room(&prev, node.as_ref(), &state, &active_room_secret).await;
                 }
                 if let Some(prev_host) = hosted_server.take() {
                     stop_hosted_server(prev_host, &state).await;
@@ -829,7 +1026,33 @@ async fn run_mesh_coordinator(
     }
 }
 
-/// Spawns the room heartbeat + roster loop supporting dual-path LAN + Internet server racing.
+/// Resolves a server `host:port` into candidate IPv6 + IPv4 `SocketAddr`s (IPv6 first if dual-stack).
+async fn resolve_server_candidates(server_addr: &str, supports_v6: bool) -> Vec<SocketAddr> {
+    if let Ok(direct) = server_addr.trim().parse::<SocketAddr>() {
+        if supports_v6 || direct.is_ipv4() {
+            return vec![direct];
+        }
+        return Vec::new();
+    }
+    let Ok(addrs) = tokio::net::lookup_host(server_addr).await else {
+        return Vec::new();
+    };
+    let mut v6 = Vec::new();
+    let mut v4 = Vec::new();
+    for a in addrs {
+        if a.is_ipv6() {
+            if supports_v6 && !v6.contains(&a) {
+                v6.push(a);
+            }
+        } else if !v4.contains(&a) {
+            v4.push(a);
+        }
+    }
+    v6.extend(v4);
+    v6
+}
+
+/// Spawns the room heartbeat + roster loop supporting multi-path LAN + IPv6 + IPv4 racing.
 #[allow(clippy::too_many_arguments)]
 fn start_room_signaling_session(
     rt: Handle,
@@ -840,6 +1063,7 @@ fn start_room_signaling_session(
     next_slot_id: Arc<AtomicU16>,
     room_directory: Arc<RwLock<HashMap<u16, RoomPeerInfo>>>,
     dialing_peers: Arc<RwLock<HashSet<u16>>>,
+    active_room_secret: Arc<RwLock<Option<[u8; 8]>>>,
     candidate_servers: Vec<SocketAddr>,
     code: String,
 ) -> ActiveRoomSession {
@@ -867,6 +1091,7 @@ fn start_room_signaling_session(
 
     rt.spawn(async move {
         let lan_addrs = discover_lan_addrs(p2p.local_addr.port());
+        let cert_sha256 = p2p.cert_sha256_hex().to_string();
         let mut heartbeat = tokio::time::interval(Duration::from_secs(2));
         let mut punched_peers: HashSet<u16> = HashSet::new();
 
@@ -885,13 +1110,14 @@ fn start_room_signaling_session(
                         name,
                         instrument,
                         lan_addrs: lan_addrs.clone(),
+                        cert_sha256: cert_sha256.clone(),
                     };
                     if let Ok(json) = serde_json::to_vec(&join_msg) {
                         let locked = locked_server.read().ok().and_then(|g| *g);
                         if let Some(srv) = locked {
                             let _ = p2p.mux_socket.send_signal(srv, &json).await;
                         } else {
-                            // Race all candidate addresses (LAN + Public IP) until first replies!
+                            // Race all candidate addresses (LAN + Global IPv6 + Public IPv4)!
                             for &cand in &candidate_servers {
                                 let _ = p2p.mux_socket.send_signal(cand, &json).await;
                             }
@@ -909,9 +1135,10 @@ fn start_room_signaling_session(
                         SignalMessage::Roster {
                             room_code: rcode,
                             your_public_addr,
+                            total_peers,
                             peers,
                         } if rcode == code => {
-                            // Lock onto the winning responder (LAN if same Wi-Fi, WAN if internet!).
+                            // Lock onto the winning responder (LAN -> IPv6 -> IPv4).
                             let need_lock = locked_server.read().ok().is_none_or(|g| g.is_none());
                             if need_lock {
                                 if let Ok(mut g) = locked_server.write() {
@@ -921,11 +1148,16 @@ fn start_room_signaling_session(
                             }
 
                             state.room_server_connected.store(true, Ordering::Relaxed);
+                            let count = if total_peers > 0 {
+                                total_peers
+                            } else {
+                                peers.len()
+                            };
                             if state.host_reachability() != HostReachability::SettingUp {
                                 state.set_status(format!(
                                     "Connected · {} musician{}",
-                                    peers.len(),
-                                    if peers.len() == 1 { "" } else { "s" }
+                                    count,
+                                    if count == 1 { "" } else { "s" }
                                 ));
                             }
 
@@ -961,6 +1193,7 @@ fn start_room_signaling_session(
                                         d.insert(remote.peer_id)
                                     };
                                     if should_dial {
+                                        let room_secret = active_room_secret.read().ok().and_then(|g| *g);
                                         rt_r.spawn(dial_room_peer_with_fallback(
                                             rt_r.clone(),
                                             p2p.clone(),
@@ -971,6 +1204,7 @@ fn start_room_signaling_session(
                                             dialing_peers.clone(),
                                             remote,
                                             your_public_addr,
+                                            room_secret,
                                         ));
                                     }
                                 } else if punched_peers.insert(remote.peer_id) {
@@ -1002,6 +1236,7 @@ async fn leave_active_room(
     session: &ActiveRoomSession,
     node: Option<&Arc<KyberP2pEndpoint>>,
     state: &AppSharedState,
+    active_room_secret: &Arc<RwLock<Option<[u8; 8]>>>,
 ) {
     let _ = session.cancel_tx.send(true);
     let maybe_srv = session.locked_server.read().ok().and_then(|g| *g);
@@ -1014,6 +1249,9 @@ async fn leave_active_room(
             let _ = p2p.mux_socket.send_signal(srv_addr, &json).await;
         }
         p2p.mux_socket.set_relay_context(None, None);
+    }
+    if let Ok(mut g) = active_room_secret.write() {
+        *g = None;
     }
     state.set_active_room(None);
     state.set_shareable_invite(None);
@@ -1034,6 +1272,148 @@ fn disconnect_all_peers(
     }
 }
 
+/// Dials a separate, congestion-isolated `kymux-video` QUIC connection and binds it to `slot_peer_id`.
+async fn dial_and_attach_video_connection(
+    p2p: Arc<KyberP2pEndpoint>,
+    active_peers: Arc<RwLock<HashMap<u16, ActivePeerEntry>>>,
+    slot_peer_id: u16,
+    local_peer_id: u16,
+    addr: SocketAddr,
+    expected_cert_sha256: Option<[u8; 32]>,
+    room_secret: Option<[u8; 8]>,
+) {
+    let Ok(Ok((video_conn, remote_cert_fp))) = tokio::time::timeout(
+        Duration::from_secs(5),
+        p2p.connect_video_peer(addr, expected_cert_sha256),
+    )
+    .await
+    else {
+        debug!(slot_peer_id, %addr, "Dedicated video QUIC connect failed or timed out");
+        return;
+    };
+
+    let auth_tag = room_secret.and_then(|sec| {
+        remote_cert_fp.map(|rc| {
+            let tag = compute_peer_auth_tag(&sec, &p2p.cert_sha256(), &rc);
+            encode_hex_32(&tag)
+        })
+    });
+
+    let bind = VideoBind {
+        peer_id: local_peer_id,
+        auth_tag,
+    };
+    if let Ok(json) = serde_json::to_vec(&bind)
+        && let Ok((mut send, _recv)) = video_conn.open_bi().await
+    {
+        let len = (json.len() as u16).to_le_bytes();
+        let _ = send.write_all(&len).await;
+        let _ = send.write_all(&json).await;
+        let _ = send.finish().await;
+    }
+
+    let attached = {
+        let guard = active_peers.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get(&slot_peer_id) {
+            entry
+                .handle
+                .net_stats
+                .dedicated_video_conn
+                .store(true, Ordering::Relaxed);
+            let _ = entry.video_conn_tx.send(Some(video_conn.clone()));
+            true
+        } else {
+            false
+        }
+    };
+    if !attached {
+        video_conn.close(0, "peer no longer active");
+    }
+}
+
+/// Handles an accepted incoming `kymux-video` QUIC connection: verifies channel-bound HMAC auth
+/// (if a room secret is active) and attaches it to the matching peer's Video TX/RX workers.
+async fn handle_incoming_video_connection(
+    video_conn: Connection,
+    remote_cert_fp: Option<[u8; 32]>,
+    local_cert_fp: [u8; 32],
+    active_room_secret: Arc<RwLock<Option<[u8; 8]>>>,
+    active_peers: Arc<RwLock<HashMap<u16, ActivePeerEntry>>>,
+) {
+    let bind: VideoBind = match tokio::time::timeout(PEER_AUTH_TIMEOUT, async {
+        let (_send, mut recv) = video_conn.accept_bi().await.ok()?;
+        let mut len_buf = [0u8; 2];
+        recv.read_exact(&mut len_buf).await.ok()?;
+        let len = u16::from_le_bytes(len_buf) as usize;
+        if len == 0 || len > 1024 {
+            return None;
+        }
+        let mut payload = vec![0u8; len];
+        recv.read_exact(&mut payload).await.ok()?;
+        serde_json::from_slice::<VideoBind>(&payload).ok()
+    })
+    .await
+    {
+        Ok(Some(b)) => b,
+        _ => {
+            video_conn.close(401, "missing video bind");
+            return;
+        }
+    };
+
+    // Enforce channel-bound room authentication on the dedicated video connection too!
+    let room_secret = active_room_secret.read().ok().and_then(|g| *g);
+    if let Some(secret) = room_secret {
+        let ok = remote_cert_fp.is_some_and(|rc| {
+            bind.auth_tag
+                .as_deref()
+                .and_then(parse_hex_32)
+                .is_some_and(|tag| verify_peer_auth_tag(&secret, &rc, &local_cert_fp, &tag))
+        });
+        if !ok {
+            warn!(
+                peer_id = bind.peer_id,
+                "Rejected unauthenticated incoming video QUIC connection"
+            );
+            video_conn.close(401, "video authentication failed");
+            return;
+        }
+    }
+
+    // Attach to the matching peer entry (brief retry handles accept race with primary audio conn).
+    for _ in 0..100 {
+        let attached = {
+            let guard = active_peers.read().unwrap_or_else(|e| e.into_inner());
+            let matched = guard.values().find(|entry| {
+                (remote_cert_fp.is_some() && entry.remote_cert_sha256 == remote_cert_fp)
+                    || (bind.peer_id != 0
+                        && entry.handle.remote_peer_id.load(Ordering::Relaxed) == bind.peer_id)
+            });
+            if let Some(entry) = matched {
+                entry
+                    .handle
+                    .net_stats
+                    .dedicated_video_conn
+                    .store(true, Ordering::Relaxed);
+                let _ = entry.video_conn_tx.send(Some(video_conn.clone()));
+                true
+            } else {
+                false
+            }
+        };
+        if attached {
+            debug!(
+                peer_id = bind.peer_id,
+                "Attached incoming dedicated video QUIC connection"
+            );
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    video_conn.close(404, "no matching peer for video connection");
+}
+
 #[allow(clippy::too_many_arguments)]
 fn register_peer_connection(
     rt: Handle,
@@ -1046,7 +1426,11 @@ fn register_peer_connection(
     label: String,
     known_info: Option<RoomPeerInfo>,
     is_relayed: bool,
-) {
+    local_cert_fp: [u8; 32],
+    remote_cert_fp: Option<[u8; 32]>,
+    room_secret: Option<[u8; 8]>,
+    cert_pinned_direct: bool,
+) -> u16 {
     let slot_peer_id = next_slot_id.fetch_add(1, Ordering::Relaxed);
     let display_label = if label == "Incoming Peer" {
         format!("Peer #{slot_peer_id}")
@@ -1063,6 +1447,13 @@ fn register_peer_connection(
         is_relayed,
     ));
 
+    if cert_pinned_direct {
+        peer_handle
+            .net_stats
+            .authenticated
+            .store(true, Ordering::Relaxed);
+    }
+
     if let Some(info) = known_info {
         peer_handle
             .remote_peer_id
@@ -1078,13 +1469,18 @@ fn register_peer_connection(
         control: peer_handle.audio_ctrl.clone(),
     });
 
-    // Spawn dedicated CPU video decoder worker for this peer.
+    // Spawn dedicated video decoder worker for this peer.
     let decoder_handle = VideoDecoderHandle::spawn(slot_peer_id, peer_handle.video_slot.clone());
     let decoder_tx = decoder_handle.sender();
 
-    // Per-peer best-effort video TX channel (capacity 1 so slow peers drop frames immediately).
+    // Per-peer non-blocking Audio TX channel (capacity 2) & Video TX channel (capacity 1).
+    let (peer_audio_tx, peer_audio_rx) = mpsc::channel::<Bytes>(PEER_AUDIO_TX_CAPACITY);
     let (peer_video_tx, peer_video_rx) = mpsc::channel::<EncodedVideoFrame>(1);
+    let (video_conn_tx, video_conn_rx) = watch::channel::<Option<Connection>>(None);
     let (cancel_tx, cancel_rx) = watch::channel(false);
+
+    // Gate audio admission until mutual channel-bound HMAC passes when in a room.
+    let auth_gate = Arc::new(AtomicBool::new(room_secret.is_none()));
 
     {
         let mut guard = active_peers.write().unwrap_or_else(|e| e.into_inner());
@@ -1092,8 +1488,11 @@ fn register_peer_connection(
             slot_peer_id,
             ActivePeerEntry {
                 conn: conn.clone(),
+                remote_cert_sha256: remote_cert_fp,
                 handle: peer_handle.clone(),
+                audio_tx: peer_audio_tx,
                 video_tx: peer_video_tx,
+                video_conn_tx,
                 cancel_tx,
                 _decoder: decoder_handle,
             },
@@ -1101,18 +1500,31 @@ fn register_peer_connection(
     }
 
     state.add_peer(peer_handle.clone());
-    info!(slot_peer_id, %addr, is_relayed, "Registered peer in P2P mesh");
+    info!(
+        slot_peer_id,
+        %addr,
+        is_relayed,
+        require_room_auth = room_secret.is_some(),
+        "Registered peer in P2P mesh"
+    );
 
-    // Task 0: PeerHello exchange over QUIC Bi-Stream (shares musician name & instrument).
+    // Task 0: Mutual PeerHello + Channel-Bound HMAC-SHA256 Authentication over QUIC Bi-Stream.
     {
         let conn_hello_tx = conn.clone();
         let state_hello = state.clone();
         rt.spawn(async move {
             let (name, instrument) = state_hello.local_identity();
+            let auth_tag = room_secret.and_then(|sec| {
+                remote_cert_fp.map(|rc| {
+                    let tag = compute_peer_auth_tag(&sec, &local_cert_fp, &rc);
+                    encode_hex_32(&tag)
+                })
+            });
             let hello = PeerHello {
                 peer_id: state_hello.local_peer_id,
                 name,
                 instrument,
+                auth_tag,
             };
             if let Ok(json) = serde_json::to_vec(&hello)
                 && let Ok((mut send, _recv)) = conn_hello_tx.open_bi().await
@@ -1126,35 +1538,140 @@ fn register_peer_connection(
 
         let conn_hello_rx = conn.clone();
         let peer_hello_rx = peer_handle.clone();
+        let auth_gate_rx = auth_gate.clone();
         let mut cancel_h = cancel_rx.clone();
+        let state_auth_cleanup = state.clone();
+        let router_auth_cleanup = audio_out_router.clone();
+        let peers_auth_cleanup = active_peers.clone();
+
+        rt.spawn(async move {
+            let mut verified_once = room_secret.is_none();
+            loop {
+                let accept_fut = conn_hello_rx.accept_bi();
+                let res = if !verified_once {
+                    tokio::select! {
+                        _ = cancel_h.changed() => {
+                            if *cancel_h.borrow() {
+                                break;
+                            }
+                            continue;
+                        }
+                        timed = tokio::time::timeout(PEER_AUTH_TIMEOUT, accept_fut) => {
+                            match timed {
+                                Ok(r) => r,
+                                Err(_) => {
+                                    warn!(slot_peer_id, "Peer authentication timed out — disconnecting");
+                                    conn_hello_rx.close(401, "authentication timeout");
+                                    remove_peer_connection(
+                                        &state_auth_cleanup,
+                                        &router_auth_cleanup,
+                                        &peers_auth_cleanup,
+                                        slot_peer_id,
+                                    );
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    tokio::select! {
+                        _ = cancel_h.changed() => {
+                            if *cancel_h.borrow() {
+                                break;
+                            }
+                            continue;
+                        }
+                        r = accept_fut => r,
+                    }
+                };
+
+                match res {
+                    Ok((_send, mut recv)) => {
+                        let mut len_buf = [0u8; 2];
+                        if recv.read_exact(&mut len_buf).await.is_ok() {
+                            let len = u16::from_le_bytes(len_buf) as usize;
+                            if len > 0 && len <= 1024 {
+                                let mut payload = vec![0u8; len];
+                                if recv.read_exact(&mut payload).await.is_ok()
+                                    && let Ok(hello) = serde_json::from_slice::<PeerHello>(&payload)
+                                {
+                                    if let Some(secret) = room_secret {
+                                        let valid = remote_cert_fp.is_some_and(|rc| {
+                                            hello
+                                                .auth_tag
+                                                .as_deref()
+                                                .and_then(parse_hex_32)
+                                                .is_some_and(|tag| {
+                                                    verify_peer_auth_tag(
+                                                        &secret,
+                                                        &rc,
+                                                        &local_cert_fp,
+                                                        &tag,
+                                                    )
+                                                })
+                                        });
+                                        if !valid {
+                                            warn!(
+                                                slot_peer_id,
+                                                name = %hello.name,
+                                                "Rejected peer with invalid room authentication proof"
+                                            );
+                                            conn_hello_rx.close(401, "authentication failed");
+                                            remove_peer_connection(
+                                                &state_auth_cleanup,
+                                                &router_auth_cleanup,
+                                                &peers_auth_cleanup,
+                                                slot_peer_id,
+                                            );
+                                            break;
+                                        }
+                                        verified_once = true;
+                                        auth_gate_rx.store(true, Ordering::Relaxed);
+                                        peer_hello_rx
+                                            .net_stats
+                                            .authenticated
+                                            .store(true, Ordering::Relaxed);
+                                    }
+
+                                    if hello.peer_id != 0 {
+                                        peer_hello_rx
+                                            .remote_peer_id
+                                            .store(hello.peer_id, Ordering::Relaxed);
+                                    }
+                                    peer_hello_rx.set_identity(&hello.name, &hello.instrument);
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+    }
+
+    // Task A0: Independent per-peer Audio TX worker (isolated from all other peers!).
+    {
+        let conn_atx = conn.clone();
+        let peer_atx = peer_handle.clone();
+        let mut cancel = cancel_rx.clone();
+        let mut peer_audio_rx = peer_audio_rx;
+
         rt.spawn(async move {
             loop {
                 tokio::select! {
-                    _ = cancel_h.changed() => {
-                        if *cancel_h.borrow() {
+                    _ = cancel.changed() => {
+                        if *cancel.borrow() {
                             break;
                         }
                     }
-                    res = conn_hello_rx.accept_bi() => {
-                        match res {
-                            Ok((_send, mut recv)) => {
-                                let mut len_buf = [0u8; 2];
-                                if recv.read_exact(&mut len_buf).await.is_ok() {
-                                    let len = u16::from_le_bytes(len_buf) as usize;
-                                    if len > 0 && len <= 1024 {
-                                        let mut payload = vec![0u8; len];
-                                        if recv.read_exact(&mut payload).await.is_ok()
-                                            && let Ok(hello) = serde_json::from_slice::<PeerHello>(&payload)
-                                        {
-                                            if hello.peer_id != 0 {
-                                                peer_hello_rx.remote_peer_id.store(hello.peer_id, Ordering::Relaxed);
-                                            }
-                                            peer_hello_rx.set_identity(&hello.name, &hello.instrument);
-                                        }
-                                    }
-                                }
-                            }
-                            Err(_) => break,
+                    maybe_dgram = peer_audio_rx.recv() => {
+                        let Some(dgram) = maybe_dgram else {
+                            break;
+                        };
+                        if conn_atx.send_datagram(dgram).await.is_ok() {
+                            peer_atx.net_stats.tx_audio_packets.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            peer_atx.net_stats.tx_audio_dropped.fetch_add(1, Ordering::Relaxed);
                         }
                     }
                 }
@@ -1162,10 +1679,11 @@ fn register_peer_connection(
         });
     }
 
-    // Task A: Audio RX (QUIC Datagrams -> rtrb -> RT Jitter Buffer).
+    // Task A: Audio RX (QUIC Datagrams on `kymux` -> auth gate -> rtrb -> RT Drift-Compensated Jitter).
     {
         let conn_rx = conn.clone();
         let peer_rx = peer_handle.clone();
+        let auth_gate_audio = auth_gate;
         let mut cancel = cancel_rx.clone();
         let state_cleanup = state.clone();
         let router_cleanup = audio_out_router.clone();
@@ -1183,6 +1701,10 @@ fn register_peer_connection(
                     res = conn_rx.read_datagram() => {
                         match res {
                             Ok(datagram) => {
+                                if !auth_gate_audio.load(Ordering::Relaxed) {
+                                    // Drop packets until mutual room HMAC verification completes.
+                                    continue;
+                                }
                                 match AudioPacket::decode(&datagram) {
                                     Ok(pkt) => {
                                         if pkt.peer_id != 0 {
@@ -1209,15 +1731,17 @@ fn register_peer_connection(
         });
     }
 
-    // Task B: Video TX (Dedicated QUIC Unidirectional Streams — 1 stream per H.264 frame).
+    // Task B: Video TX on Dedicated `kymux-video` QUIC Connection (isolated congestion window!).
     {
-        let conn_vtx = conn.clone();
         let peer_vtx = peer_handle.clone();
         let local_peer_id = state.local_peer_id;
         let mut cancel = cancel_rx.clone();
         let mut peer_video_rx = peer_video_rx;
+        let mut vconn_rx = video_conn_rx.clone();
 
         rt.spawn(async move {
+            let mut active_video_conn: Option<Connection> = vconn_rx.borrow().clone();
+
             loop {
                 tokio::select! {
                     _ = cancel.changed() => {
@@ -1225,16 +1749,26 @@ fn register_peer_connection(
                             break;
                         }
                     }
+                    changed = vconn_rx.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                        active_video_conn = vconn_rx.borrow().clone();
+                    }
                     maybe_frame = peer_video_rx.recv() => {
                         let Some(frame) = maybe_frame else {
                             break;
+                        };
+                        let Some(vconn) = active_video_conn.as_ref() else {
+                            // Dedicated video QUIC connection still handshaking — drop frame cleanly.
+                            continue;
                         };
                         let header = VideoHeader {
                             peer_id: local_peer_id,
                             frame_id: frame.frame_id,
                             payload_len: frame.nal_data.len() as u32,
                         };
-                        match conn_vtx.open_uni().await {
+                        match vconn.open_uni().await {
                             Ok(mut send_stream) => {
                                 let hdr_bytes = header.encode();
                                 let send_res = tokio::time::timeout(
@@ -1256,8 +1790,8 @@ fn register_peer_connection(
                                 }
                             }
                             Err(e) => {
-                                debug!(slot_peer_id, "Failed to open video uni stream: {e}");
-                                break;
+                                debug!(slot_peer_id, "Dedicated video stream open failed: {e}");
+                                active_video_conn = None;
                             }
                         }
                     }
@@ -1266,13 +1800,32 @@ fn register_peer_connection(
         });
     }
 
-    // Task C: Video RX (Accept QUIC Unidirectional Streams -> decode thread).
+    // Task C: Video RX on Dedicated `kymux-video` QUIC Connection -> dedicated decoder thread.
     {
-        let conn_vrx = conn.clone();
         let peer_vrx = peer_handle.clone();
         let mut cancel = cancel_rx.clone();
+        let mut vconn_rx = video_conn_rx;
 
         rt.spawn(async move {
+            // Wait until the dedicated video QUIC connection attaches.
+            let vconn = loop {
+                if let Some(vc) = vconn_rx.borrow().clone() {
+                    break vc;
+                }
+                tokio::select! {
+                    _ = cancel.changed() => {
+                        if *cancel.borrow() {
+                            return;
+                        }
+                    }
+                    res = vconn_rx.changed() => {
+                        if res.is_err() {
+                            return;
+                        }
+                    }
+                }
+            };
+
             loop {
                 tokio::select! {
                     _ = cancel.changed() => {
@@ -1280,7 +1833,7 @@ fn register_peer_connection(
                             break;
                         }
                     }
-                    res = conn_vrx.accept_uni() => {
+                    res = vconn.accept_uni() => {
                         match res {
                             Ok(mut recv_stream) => {
                                 let decoder_tx_c = decoder_tx.clone();
@@ -1305,7 +1858,7 @@ fn register_peer_connection(
                                 });
                             }
                             Err(e) => {
-                                debug!(slot_peer_id, "Peer video accept_uni ended: {e}");
+                                debug!(slot_peer_id, "Dedicated video accept_uni ended: {e}");
                                 break;
                             }
                         }
@@ -1343,6 +1896,8 @@ fn register_peer_connection(
             }
         });
     }
+
+    slot_peer_id
 }
 
 fn remove_peer_connection(
@@ -1359,6 +1914,9 @@ fn remove_peer_connection(
     if let Some(entry) = removed {
         let _ = entry.cancel_tx.send(true);
         entry.conn.close(0, "peer disconnected");
+        if let Some(vconn) = entry.video_conn_tx.borrow().as_ref() {
+            vconn.close(0, "peer disconnected");
+        }
         entry
             .handle
             .net_stats
@@ -1370,8 +1928,64 @@ fn remove_peer_connection(
     }
 }
 
-/// Helper: fires UDP hole-punch probes and establishes a direct P2P QUIC connection,
-/// automatically failing over to the Rendezvous UDP Relay if direct NAT traversal times out.
+/// Builds ordered P2P candidate addresses (Happy Eyeballs):
+/// 1. Same-NAT LAN IPv4 addresses (lowest latency on same Wi-Fi/Ethernet)
+/// 2. Global unicast IPv6 addresses (direct Internet P2P — zero NAT / zero ISP port limits!)
+/// 3. Public IPv4/IPv6 observed by Rendezvous server
+fn build_peer_dial_candidates(
+    local_addr: SocketAddr,
+    supports_v6: bool,
+    peer: &RoomPeerInfo,
+    my_public_addr: SocketAddr,
+) -> Vec<SocketAddr> {
+    let mut candidates = Vec::new();
+    let on_loopback = my_public_addr.ip().is_loopback();
+    let same_public_ip = peer.public_addr.ip() == my_public_addr.ip();
+
+    // 1. Same-NAT LAN IPv4 (or loopback in local tests).
+    if same_public_ip {
+        for &lan in &peer.lan_addrs {
+            if lan == local_addr || (!supports_v6 && lan.is_ipv6()) {
+                continue;
+            }
+            if lan.ip().is_loopback() && !on_loopback {
+                continue;
+            }
+            if lan.is_ipv4() && !candidates.contains(&lan) {
+                candidates.push(lan);
+            }
+        }
+    }
+
+    // 2. Global unicast IPv6 addresses advertised by the remote peer (direct Internet P2P!).
+    if supports_v6 {
+        for &lan in &peer.lan_addrs {
+            if lan == local_addr {
+                continue;
+            }
+            if let IpAddr::V6(v6) = lan.ip()
+                && (is_global_unicast_ipv6(v6) || (on_loopback && v6.is_loopback()))
+                && !candidates.contains(&lan)
+            {
+                candidates.push(lan);
+            }
+        }
+    }
+
+    // 3. Public observed address from Rendezvous server.
+    if peer.public_addr != local_addr
+        && (supports_v6 || peer.public_addr.is_ipv4())
+        && !candidates.contains(&peer.public_addr)
+    {
+        candidates.push(peer.public_addr);
+    }
+
+    candidates
+}
+
+/// Fires UDP hole-punch probes and establishes a pinned & authenticated direct P2P QUIC connection
+/// (plus separate dedicated Video QUIC connection), automatically failing over to the Rendezvous
+/// UDP Relay if direct NAT traversal times out.
 #[allow(clippy::too_many_arguments)]
 async fn dial_room_peer_with_fallback(
     rt: Handle,
@@ -1383,19 +1997,15 @@ async fn dial_room_peer_with_fallback(
     dialing_peers: Arc<RwLock<HashSet<u16>>>,
     peer: RoomPeerInfo,
     my_public_addr: SocketAddr,
+    room_secret: Option<[u8; 8]>,
 ) {
-    // Build ordered candidate list: prefer LAN if behind the same NAT/localhost, then public addr.
-    let mut candidates: Vec<SocketAddr> = Vec::new();
-    if peer.public_addr.ip() == my_public_addr.ip() {
-        for &lan in &peer.lan_addrs {
-            if lan != p2p.local_addr && !candidates.contains(&lan) {
-                candidates.push(lan);
-            }
-        }
-    }
-    if peer.public_addr != p2p.local_addr && !candidates.contains(&peer.public_addr) {
-        candidates.push(peer.public_addr);
-    }
+    let candidates = build_peer_dial_candidates(
+        p2p.local_addr,
+        p2p.mux_socket.is_dual_stack_v6(),
+        &peer,
+        my_public_addr,
+    );
+    let expected_cert_fp = parse_hex_32(&peer.cert_sha256);
 
     // 1. Fire short burst of UDP hole-punch probes to open bidirectional NAT pinholes.
     for _ in 0..4 {
@@ -1408,12 +2018,17 @@ async fn dial_room_peer_with_fallback(
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 
-    // 2. Attempt Direct P2P QUIC connection across candidates first.
-    let mut connected: Option<(Connection, SocketAddr, bool)> = None;
+    // 2. Attempt Direct P2P QUIC connection across candidates first (with TLS cert pinning!).
+    let mut connected: Option<(Connection, Option<[u8; 32]>, SocketAddr, bool)> = None;
     for cand in candidates {
-        match tokio::time::timeout(DIRECT_CONNECT_TIMEOUT, p2p.connect_peer(cand, None)).await {
-            Ok(Ok(conn)) => {
-                connected = Some((conn, cand, false));
+        match tokio::time::timeout(
+            DIRECT_CONNECT_TIMEOUT,
+            p2p.connect_audio_peer(cand, expected_cert_fp),
+        )
+        .await
+        {
+            Ok(Ok((conn, remote_fp))) => {
+                connected = Some((conn, remote_fp, cand, false));
                 break;
             }
             Ok(Err(e)) => {
@@ -1425,7 +2040,7 @@ async fn dial_room_peer_with_fallback(
         }
     }
 
-    // 3. Automatic UDP Relay fallback (still 100% end-to-end TLS 1.3 Kyber QUIC!).
+    // 3. Automatic UDP Relay fallback (still 100% mutually authenticated TLS 1.3 Kyber QUIC!).
     if connected.is_none() {
         let relay_addr = relay_virtual_addr(peer.peer_id);
         info!(
@@ -1433,10 +2048,14 @@ async fn dial_room_peer_with_fallback(
             name = %peer.name,
             "Direct UDP blocked by NAT — falling back to encrypted UDP Relay"
         );
-        match tokio::time::timeout(Duration::from_secs(5), p2p.connect_peer(relay_addr, None)).await
+        match tokio::time::timeout(
+            Duration::from_secs(5),
+            p2p.connect_audio_peer(relay_addr, expected_cert_fp),
+        )
+        .await
         {
-            Ok(Ok(conn)) => {
-                connected = Some((conn, relay_addr, true));
+            Ok(Ok((conn, remote_fp))) => {
+                connected = Some((conn, remote_fp, relay_addr, true));
             }
             Ok(Err(e)) => {
                 warn!(peer_id = peer.peer_id, "Relayed QUIC connect failed: {e}");
@@ -1451,7 +2070,7 @@ async fn dial_room_peer_with_fallback(
         d.remove(&peer.peer_id);
     }
 
-    if let Some((conn, target_addr, is_relayed)) = connected {
+    if let Some((conn, remote_cert_fp, target_addr, is_relayed)) = connected {
         // Avoid duplicate registration if the peer disconnected or was already registered.
         let already_connected = {
             let guard = active_peers.read().unwrap_or_else(|e| e.into_inner());
@@ -1465,18 +2084,35 @@ async fn dial_room_peer_with_fallback(
         }
 
         let label = target_addr.to_string();
-        register_peer_connection(
-            rt,
+        let local_cert_fp = p2p.cert_sha256();
+        let local_peer_id = state.local_peer_id;
+        let slot_id = register_peer_connection(
+            rt.clone(),
             state,
             audio_out_router,
-            active_peers,
+            active_peers.clone(),
             next_slot_id,
             conn,
             target_addr,
             label,
             Some(peer),
             is_relayed,
+            local_cert_fp,
+            remote_cert_fp,
+            room_secret,
+            false,
         );
+
+        // Immediately spawn the separate, congestion-isolated Video QUIC connection (`kymux-video`)!
+        rt.spawn(dial_and_attach_video_connection(
+            p2p,
+            active_peers,
+            slot_id,
+            local_peer_id,
+            target_addr,
+            expected_cert_fp.or(remote_cert_fp),
+            room_secret,
+        ));
     }
 }
 
@@ -1488,17 +2124,12 @@ async fn punch_for_incoming_peer(
     peer: RoomPeerInfo,
     my_public_addr: SocketAddr,
 ) {
-    let mut targets = Vec::new();
-    if peer.public_addr.ip() == my_public_addr.ip() {
-        for &lan in &peer.lan_addrs {
-            if lan != local_addr && !targets.contains(&lan) {
-                targets.push(lan);
-            }
-        }
-    }
-    if peer.public_addr != local_addr && !targets.contains(&peer.public_addr) {
-        targets.push(peer.public_addr);
-    }
+    let targets = build_peer_dial_candidates(
+        local_addr,
+        mux_socket.is_dual_stack_v6(),
+        &peer,
+        my_public_addr,
+    );
 
     for _ in 0..8 {
         for &t in &targets {

@@ -18,10 +18,10 @@ use crate::video::codec::create_best_decoder;
 const DECODER_QUEUE_CAPACITY: usize = 2;
 
 /// Handle to a peer's dedicated video decoder thread.
-/// Automatically shuts down the worker thread when dropped.
+/// Automatically signals the worker thread to exit when dropped without blocking async callers.
 pub struct VideoDecoderHandle {
     tx: Option<SyncSender<(u32, Vec<u8>)>>,
-    join: Option<JoinHandle<()>>,
+    _join: Option<JoinHandle<()>>,
 }
 
 impl VideoDecoderHandle {
@@ -65,7 +65,10 @@ impl VideoDecoderHandle {
             })
             .ok();
 
-        Self { tx: Some(tx), join }
+        Self {
+            tx: Some(tx),
+            _join: join,
+        }
     }
 
     pub fn sender(&self) -> SyncSender<(u32, Vec<u8>)> {
@@ -78,9 +81,9 @@ impl VideoDecoderHandle {
 
 impl Drop for VideoDecoderHandle {
     fn drop(&mut self) {
+        // Drop our sender immediately without blocking `.join()` on the caller's thread (which
+        // may be a Tokio worker thread that also needs to drop Task C's cloned `SyncSender`).
+        // Once all `SyncSender` clones are dropped, `rx.recv()` returns `Err` and the OS thread exits.
         self.tx.take();
-        if let Some(handle) = self.join.take() {
-            let _ = handle.join();
-        }
     }
 }

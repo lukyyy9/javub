@@ -82,7 +82,7 @@ impl VideoGridRenderer {
             .retain(|&key, _| key == LOCAL_TEXTURE_KEY || peers.iter().any(|p| p.peer_id == key));
     }
 
-    /// Renders the responsive 1–4 musician video grid inside the central viewport.
+    /// Renders the responsive 1–8 musician video grid inside the central viewport.
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -98,16 +98,27 @@ impl VideoGridRenderer {
             let _ = self.poll_slot(&ctx, peer.peer_id, &peer.video_slot);
         }
 
+        let avail = ui.available_size();
         let total_tiles = 1 + peers.len();
-        let cols = if total_tiles <= 1 { 1 } else { 2 };
+        let cols = match total_tiles {
+            0..=1 => 1,
+            2..=4 => 2,
+            5..=6 => 3,
+            _ => {
+                if avail.x >= 960.0 {
+                    4
+                } else {
+                    3
+                }
+            }
+        };
         let rows = total_tiles.div_ceil(cols);
 
-        let avail = ui.available_size();
         let spacing = 10.0;
         let tile_w =
             ((avail.x - spacing * (cols.saturating_sub(1) as f32)) / cols as f32).max(160.0);
         let tile_h =
-            ((avail.y - spacing * (rows.saturating_sub(1) as f32)) / rows as f32).max(120.0);
+            ((avail.y - spacing * (rows.saturating_sub(1) as f32)) / rows as f32).max(110.0);
 
         let mut tile_idx = 0usize;
         for _row in 0..rows {
@@ -233,7 +244,8 @@ fn render_video_tile(
     } else {
         // Friendly musician avatar circle when camera is off (audio-only jam).
         let center = rect.center() - Vec2::new(0.0, 8.0);
-        painter.circle_filled(center, 34.0, Color32::from_rgb(30, 36, 48));
+        let radius = (rect.height() * 0.16).clamp(20.0, 34.0);
+        painter.circle_filled(center, radius, Color32::from_rgb(30, 36, 48));
         let initial = title
             .chars()
             .next()
@@ -244,7 +256,7 @@ fn render_video_tile(
             center,
             egui::Align2::CENTER_CENTER,
             initial,
-            egui::FontId::proportional(26.0),
+            egui::FontId::proportional((radius * 0.78).clamp(16.0, 26.0)),
             Color32::from_rgb(180, 198, 224),
         );
     }

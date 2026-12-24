@@ -4,7 +4,7 @@
 //! 2. Automatic UDP Relay Fallback — simulates strict NAT firewalls blocking all direct UDP traffic
 //!    and verifies automatic failover to encrypted Kyber QUIC over the Rendezvous UDP Relay.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -15,7 +15,8 @@ use tokio::sync::watch;
 use jam_kyber::audio::output::{AudioOutRouter, RtAudioMixer};
 use jam_kyber::network::init_kyber_crypto;
 use jam_kyber::network::mesh::spawn_mesh;
-use jam_kyber::network::signaling::run_rendezvous_server;
+use jam_kyber::network::mux_socket::SIG_MAGIC;
+use jam_kyber::network::signaling::{MAX_ROOM_SIZE, SignalMessage, run_rendezvous_server};
 use jam_kyber::protocol::{AUDIO_FRAME_SAMPLES, AudioFrame};
 use jam_kyber::state::AppSharedState;
 use jam_kyber::video::capture::create_h264_encoder;
@@ -124,6 +125,12 @@ fn room_code_three_musicians_auto_mesh_with_names_audio_and_video() {
         names_on_a.iter().any(|n| n == "Sam · Drums"),
         "Expected 'Sam · Drums' in {names_on_a:?}"
     );
+    assert!(
+        peers_a
+            .iter()
+            .all(|p| p.net_stats.authenticated.load(Ordering::Relaxed)),
+        "All room peers must complete mutual cryptographic authentication"
+    );
 
     // Stream audio from B & C -> verify mixed audio on A.
     let tone = AudioFrame::new([12_000i16; AUDIO_FRAME_SAMPLES]);
@@ -152,6 +159,20 @@ fn room_code_three_musicians_auto_mesh_with_names_audio_and_video() {
         }
     }
     assert!(peak > 0.4, "Expected mixed audio from B+C on A, got {peak}");
+
+    // Wait for dedicated video QUIC connections to attach on A's peers before streaming H.264.
+    let t_vconn = Instant::now();
+    while !state_a
+        .peers_snapshot()
+        .iter()
+        .all(|p| p.net_stats.dedicated_video_conn.load(Ordering::Relaxed))
+    {
+        assert!(
+            t_vconn.elapsed() < Duration::from_secs(5),
+            "Dedicated video QUIC connections did not attach in room mesh"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
 
     // Stream H.264 video from A -> verify decoded frame arrives on B.
     let mut encoder = create_h264_encoder().expect("create encoder");
@@ -367,8 +388,8 @@ fn self_hosted_invite_code_zero_external_server_three_musicians() {
         std::thread::sleep(Duration::from_millis(15));
     };
     assert!(
-        invite_code.starts_with("JAM-"),
-        "Expected self-contained JAM-... code, got {invite_code}"
+        invite_code.starts_with("JAM2-"),
+        "Expected self-contained JAM2-... code, got {invite_code}"
     );
 
     // 2. Friends B & C join using ONLY that single invite code (fallback_server = None!).
@@ -431,4 +452,336 @@ fn self_hosted_invite_code_zero_external_server_three_musicians() {
     mesh_b.shutdown();
     mesh_c.shutdown();
     std::thread::sleep(Duration::from_millis(50));
+}
+
+#[test]
+fn ipv6_dual_stack_self_hosted_invite_and_media_end_to_end() {
+    init_kyber_crypto();
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    let state_host = AppSharedState::new(0x1201, 0);
+    state_host.set_local_identity("Chloe", "Synth");
+    let (_in_h, cons_h) = rtrb::RingBuffer::<AudioFrame>::new(64);
+    let (router_h, rt_h) = AudioOutRouter::new();
+    let mut mixer_host = RtAudioMixer::new(rt_h, state_host.clone(), 2);
+    let (mesh_host, video_tx_h, _bh) =
+        spawn_mesh(rt.handle(), state_host.clone(), router_h, cons_h);
+
+    let state_friend = AppSharedState::new(0x1202, 0);
+    state_friend.set_local_identity("Niko", "Guitar");
+    let (mut in_f, cons_f) = rtrb::RingBuffer::<AudioFrame>::new(64);
+    let (router_f, _rt_f) = AudioOutRouter::new();
+    let (mesh_friend, _vtx_f, _bf) =
+        spawn_mesh(rt.handle(), state_friend.clone(), router_f, cons_f);
+
+    // Bind dual-stack `[::]:0` sockets (handles IPv6 AND IPv4 on a single socket!).
+    let dual_bind = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0);
+    mesh_host.start_server_on_addr(dual_bind);
+    mesh_friend.start_server_on_addr(dual_bind);
+
+    let t0 = Instant::now();
+    while !(state_host.server_running.load(Ordering::Relaxed)
+        && state_friend.server_running.load(Ordering::Relaxed))
+    {
+        assert!(t0.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    mesh_host.create_hosted_room_ipv6_local_test();
+    let t_inv = Instant::now();
+    let invite_code = loop {
+        if let Some(code) = state_host.shareable_invite() {
+            break code;
+        }
+        assert!(t_inv.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(15));
+    };
+    assert!(invite_code.starts_with("JAM2-"));
+
+    mesh_friend.join_invite_code(invite_code, None);
+
+    let t_conn = Instant::now();
+    while state_host.peers_snapshot().is_empty() || state_friend.peers_snapshot().is_empty() {
+        assert!(
+            t_conn.elapsed() < Duration::from_secs(8),
+            "IPv6 dual-stack invite connection timed out"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let peer_on_host = state_host.peers_snapshot()[0].clone();
+    let peer_on_friend = state_friend.peers_snapshot()[0].clone();
+    assert!(
+        peer_on_host.addr.is_ipv6() && peer_on_friend.addr.is_ipv6(),
+        "Expected native IPv6 peer addresses, got host={} friend={}",
+        peer_on_host.addr,
+        peer_on_friend.addr
+    );
+
+    let t_auth = Instant::now();
+    while !(peer_on_host.net_stats.authenticated.load(Ordering::Relaxed)
+        && peer_on_friend
+            .net_stats
+            .authenticated
+            .load(Ordering::Relaxed)
+        && peer_on_host
+            .net_stats
+            .dedicated_video_conn
+            .load(Ordering::Relaxed))
+    {
+        assert!(t_auth.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Audio over IPv6 QUIC Datagrams
+    let tone = AudioFrame::new([13_000i16; AUDIO_FRAME_SAMPLES]);
+    for _ in 0..14 {
+        let _ = in_f.push(tone);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let t_aud = Instant::now();
+    while peer_on_host
+        .net_stats
+        .rx_audio_packets
+        .load(Ordering::Relaxed)
+        < 5
+    {
+        assert!(t_aud.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let mut stereo = [0.0f32; AUDIO_FRAME_SAMPLES * 2];
+    let mut peak = 0.0f32;
+    for _ in 0..6 {
+        mixer_host.process_f32(&mut stereo);
+        for &s in &stereo {
+            peak = peak.max(s.abs());
+        }
+    }
+    assert!(peak > 0.25, "Expected audible IPv6 audio, got {peak}");
+
+    // Video over dedicated IPv6 `kymux-video` QUIC connection
+    let mut encoder = create_h264_encoder().expect("encoder");
+    let w = VIDEO_WIDTH as usize;
+    let h = VIDEO_HEIGHT as usize;
+    let mut rgba = vec![255u8; w * h * 4];
+    let mut yuv = YUVBuffer::new(w, h);
+    for fid in 0..4u32 {
+        generate_test_pattern_rgba(fid, &mut rgba);
+        yuv.read_rgba8(RgbaSliceU8::new(&rgba, (w, h)));
+        if fid == 0 {
+            encoder.force_intra_frame();
+        }
+        let bs = encoder.encode(&yuv).expect("encode");
+        let _ = video_tx_h.try_send(EncodedVideoFrame {
+            frame_id: fid,
+            nal_data: bs.to_vec(),
+            is_keyframe: fid == 0,
+        });
+        std::thread::sleep(Duration::from_millis(35));
+    }
+    let t_vid = Instant::now();
+    let mut got_video = false;
+    while t_vid.elapsed() < Duration::from_secs(5) {
+        if let Ok(g) = peer_on_friend.video_slot.try_lock()
+            && g.is_some()
+        {
+            got_video = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(got_video, "Expected decoded IPv6 video frame on friend");
+
+    mesh_host.shutdown();
+    mesh_friend.shutdown();
+    std::thread::sleep(Duration::from_millis(50));
+}
+
+#[test]
+fn wrong_room_secret_is_cryptographically_rejected() {
+    init_kyber_crypto();
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    let (srv_addr, srv_stop) = spawn_test_rendezvous(rt.handle());
+    let srv_str = srv_addr.to_string();
+
+    let state_a = AppSharedState::new(0x7001, 0);
+    state_a.set_local_identity("Host", "Guitar");
+    let (_in_a, cons_a) = rtrb::RingBuffer::<AudioFrame>::new(64);
+    let (router_a, _rt_a) = AudioOutRouter::new();
+    let (mesh_a, _vtx_a, _ba) = spawn_mesh(rt.handle(), state_a.clone(), router_a, cons_a);
+
+    let state_rogue = AppSharedState::new(0x7002, 0);
+    state_rogue.set_local_identity("Rogue", "Kazoo");
+    let (mut in_r, cons_r) = rtrb::RingBuffer::<AudioFrame>::new(64);
+    let (router_r, _rt_r) = AudioOutRouter::new();
+    let (mesh_rogue, _vtx_r, _br) = spawn_mesh(rt.handle(), state_rogue.clone(), router_r, cons_r);
+
+    let ep_bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    mesh_a.start_server_on_addr(ep_bind);
+    mesh_rogue.start_server_on_addr(ep_bind);
+
+    let t0 = Instant::now();
+    while !(state_a.server_running.load(Ordering::Relaxed)
+        && state_rogue.server_running.load(Ordering::Relaxed))
+    {
+        assert!(t0.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    // Both join the same signaling room, but with DIFFERENT out-of-band room secrets!
+    mesh_a.join_room_with_secret(&srv_str, "AUTH-TEST", [0xAA; 8]);
+    mesh_rogue.join_room_with_secret(&srv_str, "AUTH-TEST", [0xBB; 8]);
+
+    // Rogue tries to blast audio immediately while connecting.
+    let tone = AudioFrame::new([15_000i16; AUDIO_FRAME_SAMPLES]);
+    for _ in 0..20 {
+        let _ = in_r.push(tone);
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    // Allow handshake + rejection to settle: neither peer should remain authenticated or connected!
+    std::thread::sleep(Duration::from_millis(600));
+    let peers_a = state_a.peers_snapshot();
+    assert!(
+        peers_a.is_empty()
+            || peers_a
+                .iter()
+                .all(|p| !p.net_stats.authenticated.load(Ordering::Relaxed)),
+        "Rogue peer with wrong secret must never be authenticated on A"
+    );
+    assert!(
+        peers_a.is_empty(),
+        "Rogue peer with wrong secret must be disconnected from A's mesh"
+    );
+
+    mesh_a.shutdown();
+    mesh_rogue.shutdown();
+    let _ = srv_stop.send(true);
+    std::thread::sleep(Duration::from_millis(50));
+}
+
+#[test]
+fn six_musician_full_mesh_and_eight_musician_room_capacity() {
+    init_kyber_crypto();
+    assert_eq!(MAX_ROOM_SIZE, 8);
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    let (srv_addr, srv_stop) = spawn_test_rendezvous(rt.handle());
+    let srv_str = srv_addr.to_string();
+
+    // 1. Verify 6 live musicians form a complete 6-node Full Mesh (5 remote peers each — beyond old 4 cap!).
+    let mut states = Vec::new();
+    let mut meshes = Vec::new();
+    let mut _bridges = Vec::new();
+    let mut _rt_chans = Vec::new();
+
+    let ep_bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    for idx in 0..6u16 {
+        let st = AppSharedState::new(0x8001 + idx, 0);
+        st.set_local_identity(&format!("Bandmate{}", idx + 1), "Inst");
+        let (_prod, cons) = rtrb::RingBuffer::<AudioFrame>::new(64);
+        let (router, rt_chan) = AudioOutRouter::new();
+        let (mesh, _vtx, bridge) = spawn_mesh(rt.handle(), st.clone(), router, cons);
+        mesh.start_server_on_addr(ep_bind);
+        states.push(st);
+        meshes.push(mesh);
+        _bridges.push(bridge);
+        _rt_chans.push(rt_chan);
+    }
+
+    let t0 = Instant::now();
+    while !states
+        .iter()
+        .all(|s| s.server_running.load(Ordering::Relaxed))
+    {
+        assert!(t0.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    for mesh in &meshes {
+        mesh.join_room(&srv_str, "BIG-BAND-8");
+    }
+
+    let t_mesh = Instant::now();
+    while !states.iter().all(|s| s.peers_snapshot().len() == 5) {
+        assert!(
+            t_mesh.elapsed() < Duration::from_secs(12),
+            "6-musician full mesh timed out (counts: {:?})",
+            states
+                .iter()
+                .map(|s| s.peers_snapshot().len())
+                .collect::<Vec<_>>()
+        );
+        std::thread::sleep(Duration::from_millis(30));
+    }
+
+    // 2. Verify musicians #7 and #8 are accepted into the same room, while #9 receives room-full error!
+    rt.block_on(async {
+        let mut extra_socks = Vec::new();
+        for pid in [0x8007u16, 0x8008u16, 0x8009u16] {
+            let sock = UdpSocket::bind("127.0.0.1:0").await.expect("bind extra");
+            let msg = SignalMessage::Join {
+                room_code: "BIG-BAND-8".to_string(),
+                peer_id: pid,
+                name: format!("Extra{pid:X}"),
+                instrument: "Horn".to_string(),
+                lan_addrs: vec![],
+                cert_sha256: String::new(),
+            };
+            let mut pkt = Vec::new();
+            pkt.extend_from_slice(&SIG_MAGIC);
+            pkt.extend_from_slice(&serde_json::to_vec(&msg).unwrap());
+            sock.send_to(&pkt, srv_addr).await.unwrap();
+
+            let mut buf = [0u8; 2048];
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            let reply: SignalMessage = loop {
+                let (n, _) = tokio::time::timeout_at(deadline, sock.recv_from(&mut buf))
+                    .await
+                    .expect("signaling reply")
+                    .expect("recv");
+                if n > 4 && buf[0..4] == SIG_MAGIC {
+                    break serde_json::from_slice(&buf[4..n]).unwrap();
+                }
+            };
+            if pid == 0x8009 {
+                match reply {
+                    SignalMessage::Error { message } => {
+                        assert!(
+                            message.contains("max 8 musicians"),
+                            "Expected max 8 musicians error, got: {message}"
+                        );
+                    }
+                    other => panic!("Expected room full error for 9th musician, got {other:?}"),
+                }
+            } else {
+                match reply {
+                    SignalMessage::Roster { peers, .. } => {
+                        assert!(peers.iter().any(|p| p.peer_id == pid));
+                    }
+                    other => panic!("Expected Roster for musician {pid:X}, got {other:?}"),
+                }
+            }
+            extra_socks.push(sock);
+        }
+    });
+
+    for mesh in &meshes {
+        mesh.shutdown();
+    }
+    let _ = srv_stop.send(true);
+    std::thread::sleep(Duration::from_millis(60));
 }

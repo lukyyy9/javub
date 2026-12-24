@@ -6,7 +6,7 @@
 
 use std::net::SocketAddr;
 use std::sync::atomic::{
-    AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+    AtomicBool, AtomicI32, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering,
 };
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -16,7 +16,7 @@ use crate::protocol::AUDIO_SAMPLE_RATE;
 use crate::video::VideoFrame;
 use crate::video::codec::CodecBackend;
 
-/// Maximum simultaneous remote peers supported in the RT mixer (MVP targets 2–4 musicians).
+/// Maximum simultaneous remote peers supported in the RT mixer (supports up to 8 musicians total).
 pub const MAX_REMOTE_PEERS: usize = 8;
 
 /// Non-blocking single-frame handoff slot from video decoder/capture -> UI (`try_lock()`).
@@ -43,6 +43,7 @@ pub struct PeerAudioControl {
     lost_packets: AtomicU64,
     buffered_frames: AtomicUsize,
     peak_level_bits: AtomicU32,
+    drift_ppm_x10: AtomicI32,
 }
 
 impl Default for PeerAudioControl {
@@ -74,6 +75,7 @@ impl PeerAudioControl {
             lost_packets: AtomicU64::new(0),
             buffered_frames: AtomicUsize::new(0),
             peak_level_bits: AtomicU32::new(0.0_f32.to_bits()),
+            drift_ppm_x10: AtomicI32::new(0),
         }
     }
 
@@ -150,6 +152,7 @@ impl PeerAudioControl {
         lost_packets: u64,
         buffered_frames: usize,
         peak_level: f32,
+        drift_ppm: f64,
     ) {
         self.effective_jitter_frames
             .store(effective_target, Ordering::Relaxed);
@@ -161,6 +164,14 @@ impl PeerAudioControl {
             .store(buffered_frames, Ordering::Relaxed);
         self.peak_level_bits
             .store(peak_level.to_bits(), Ordering::Relaxed);
+        self.drift_ppm_x10
+            .store((drift_ppm * 10.0).round() as i32, Ordering::Relaxed);
+    }
+
+    /// Adaptive clock-drift compensation currently applied to this peer (in ppm).
+    #[inline]
+    pub fn drift_ppm(&self) -> f32 {
+        self.drift_ppm_x10.load(Ordering::Relaxed) as f32 / 10.0
     }
 
     #[inline]
@@ -212,11 +223,16 @@ pub struct PeerNetworkStats {
     pub rtt_us: AtomicU64,
     pub quic_packets_lost: AtomicU64,
     pub tx_audio_packets: AtomicU64,
+    pub tx_audio_dropped: AtomicU64,
     pub rx_audio_packets: AtomicU64,
     pub tx_video_frames: AtomicU64,
     pub rx_video_frames: AtomicU64,
     pub connected: AtomicBool,
     pub is_relayed: AtomicBool,
+    /// True once mutual cryptographic authentication (TLS cert pin / channel-bound room HMAC) succeeded.
+    pub authenticated: AtomicBool,
+    /// True once the separate dedicated video QUIC connection (`kymux-video`) is attached.
+    pub dedicated_video_conn: AtomicBool,
 }
 
 impl PeerNetworkStats {
@@ -318,11 +334,13 @@ impl PeerHandle {
 pub enum HostReachability {
     #[default]
     NotHosting,
-    /// Opening UPnP router port & discovering public IP in background.
+    /// Opening UPnP router port & discovering public IPv4/IPv6 in background.
     SettingUp,
-    /// UPnP succeeded and public IP discovered — friends can join from Internet or LAN.
+    /// Public IPv4 (UPnP) and/or direct global IPv6 discovered — friends can join from Internet or LAN.
     InternetAndLan,
-    /// UPnP unavailable on this router — works on LAN (or if port is manually forwarded).
+    /// Global IPv6 available (direct P2P over IPv6 even without IPv4 UPnP, e.g. Free shared IPv4).
+    InternetIpv6AndLan,
+    /// Neither UPnP IPv4 nor global IPv6 available — works on same Wi-Fi/LAN.
     LanOnly,
 }
 
@@ -333,6 +351,7 @@ impl HostReachability {
             HostReachability::SettingUp => 1,
             HostReachability::InternetAndLan => 2,
             HostReachability::LanOnly => 3,
+            HostReachability::InternetIpv6AndLan => 4,
         }
     }
 
@@ -341,6 +360,7 @@ impl HostReachability {
             1 => HostReachability::SettingUp,
             2 => HostReachability::InternetAndLan,
             3 => HostReachability::LanOnly,
+            4 => HostReachability::InternetIpv6AndLan,
             _ => HostReachability::NotHosting,
         }
     }
