@@ -42,7 +42,7 @@ if (-not $env:CPAL_ASIO_DIR) {
 if ($env:CPAL_ASIO_DIR) {
     $SdkRootPosix = $env:CPAL_ASIO_DIR -replace '\\', '/'
     if (-not $env:CXXFLAGS) { $env:CXXFLAGS = "-I$SdkRootPosix" }
-    if (-not $env:BINDGEN_EXTRA_CLANG_ARGS) { $env:BINDGEN_EXTRA_CLANG_ARGS = "-I$SdkRootPosix" }
+    if (-not $env:BINDGEN_EXTRA_CLANG_ARGS) { $env:BINDGEN_EXTRA_CLANG_ARGS = "-I$SdkRootPosix -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH" }
 }
 
 Write-Host "==> Building Windows release binary (with ASIO + WASAPI support)..."
