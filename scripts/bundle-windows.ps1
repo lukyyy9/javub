@@ -1,4 +1,5 @@
-# Packages Jam Kyber into a portable Windows x64 zip bundle (`dist/Jam-Kyber-Windows-x64.zip`).
+# Packages Jam Kyber into a portable Windows x64 zip bundle (`dist/Jam-Kyber-Windows-x64.zip`)
+# with native low-latency ASIO support compiled in (falls back cleanly to WASAPI if no ASIO driver).
 # Usage (PowerShell on Windows):
 #   .\scripts\bundle-windows.ps1
 
@@ -12,8 +13,13 @@ $ZipPath = Join-Path $DistDir "Jam-Kyber-Windows-x64.zip"
 
 Set-Location $ProjectDir
 
-Write-Host "==> Building Windows release binary..."
-cargo build --release --bin jam-kyber
+# Ensure bindgen (used by asio-sys) finds libclang when LLVM is installed in its standard location.
+if (-not $env:LIBCLANG_PATH -and (Test-Path "C:\Program Files\LLVM\bin\libclang.dll")) {
+    $env:LIBCLANG_PATH = "C:\Program Files\LLVM\bin"
+}
+
+Write-Host "==> Building Windows release binary (with ASIO + WASAPI support)..."
+cargo build --release --features asio --bin jam-kyber
 
 Write-Host "==> Staging portable Windows bundle..."
 if (Test-Path $StagingDir) { Remove-Item -Recurse -Force $StagingDir }

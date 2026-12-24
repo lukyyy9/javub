@@ -2,7 +2,8 @@
 //! and the `eframe` / `egui` native desktop window (`wgpu` backend).
 //!
 //! Optional CLI flags:
-//! `jam-kyber --port 5000 --name "Lucas" --instrument "Guitar" --server 127.0.0.1:4444 --room GROOVE-42`
+//! `jam-kyber --host --name "Lucas" --instrument "Guitar"`
+//! `jam-kyber --join JAM2-XXXX-... --name "Alex" --instrument "Bass"`
 //! `jam-kyber --port 5001 --peer 127.0.0.1:5000`
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -23,8 +24,7 @@ struct CliArgs {
     port: Option<u16>,
     name: Option<String>,
     instrument: Option<String>,
-    server: Option<String>,
-    room: Option<String>,
+    invite: Option<String>,
     host: bool,
     initial_peers: Vec<SocketAddr>,
 }
@@ -34,8 +34,7 @@ fn parse_cli_args() -> CliArgs {
         port: None,
         name: None,
         instrument: None,
-        server: None,
-        room: None,
+        invite: None,
         host: false,
         initial_peers: Vec::new(),
     };
@@ -56,11 +55,8 @@ fn parse_cli_args() -> CliArgs {
             "--instrument" => {
                 cli.instrument = args.next();
             }
-            "--server" | "-s" => {
-                cli.server = args.next();
-            }
-            "--room" | "--join" | "-r" => {
-                cli.room = args.next();
+            "--join" | "--room" | "-r" => {
+                cli.invite = args.next();
             }
             "--host" => {
                 cli.host = true;
@@ -102,9 +98,6 @@ fn main() -> eframe::Result<()> {
     }
     if let Some(inst) = cli.instrument {
         config.instrument = inst;
-    }
-    if let Some(srv) = cli.server {
-        config.signaling_server = srv;
     }
     let listen_port = cli.port.unwrap_or(config.listen_port);
 
@@ -152,14 +145,9 @@ fn main() -> eframe::Result<()> {
     if cli.host {
         mesh.create_hosted_room();
         start_in_jam = true;
-    } else if let Some(room) = cli.room {
-        config.last_room_code = room.clone();
-        let fallback = if config.signaling_server.trim().is_empty() {
-            None
-        } else {
-            Some(config.signaling_server.clone())
-        };
-        mesh.join_invite_code(room, fallback);
+    } else if let Some(invite) = cli.invite {
+        config.last_invite_code = invite.clone();
+        mesh.join_invite_code(invite);
         start_in_jam = true;
     }
     for peer_addr in cli.initial_peers {

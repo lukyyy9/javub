@@ -39,8 +39,8 @@ pub const KYMUX_VIDEO_ALPN: &[u8] = b"kymux-video";
 /// Tight QUIC datagram send buffer (~6 audio frames = ~8 ms max) so audio never queues behind CWND.
 pub const AUDIO_DATAGRAM_SEND_BUFFER_BYTES: usize = 6 * AUDIO_PACKET_SIZE;
 
-/// Bounded QUIC datagram receive buffer (~16 audio frames).
-pub const AUDIO_DATAGRAM_RECV_BUFFER_BYTES: usize = 16 * AUDIO_PACKET_SIZE;
+/// Bounded QUIC datagram receive buffer matching the 64-slot RT audio ring (~85.3 ms burst cushion).
+pub const AUDIO_DATAGRAM_RECV_BUFFER_BYTES: usize = 64 * AUDIO_PACKET_SIZE;
 
 static INIT_CRYPTO: Once = Once::new();
 

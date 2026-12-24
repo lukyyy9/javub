@@ -57,8 +57,8 @@ pub struct AppConfig {
     pub output_device: Option<String>,
     pub video_source: String,
     pub listen_port: u16,
-    pub signaling_server: String,
-    pub last_room_code: String,
+    #[serde(alias = "last_room_code")]
+    pub last_invite_code: String,
     pub jitter_preset: JitterPreset,
     pub show_advanced_stats: bool,
     pub completed_soundcheck: bool,
@@ -80,8 +80,7 @@ impl Default for AppConfig {
             output_device: None,
             video_source: "off".to_string(),
             listen_port: 5000,
-            signaling_server: "127.0.0.1:4444".to_string(),
-            last_room_code: String::new(),
+            last_invite_code: String::new(),
             jitter_preset: JitterPreset::Auto,
             show_advanced_stats: false,
             completed_soundcheck: false,
@@ -158,18 +157,7 @@ impl AppConfig {
     }
 }
 
-/// Generates an easy-to-read musical room code (e.g. `GROOVE-482`, `JAZZ-719`).
-pub fn generate_room_code() -> String {
-    const WORDS: &[&str] = &[
-        "GROOVE", "FUNK", "JAZZ", "BLUES", "TEMPO", "CHORD", "SWING", "RIFF", "PULSE", "BEAT",
-        "VIBE", "SOUL", "ROCK", "SYNTH", "BASS", "JAM",
-    ];
-    let idx = (rand::random::<u32>() as usize) % WORDS.len();
-    let num = 100 + (rand::random::<u16>() % 900);
-    format!("{}-{num}", WORDS[idx])
-}
-
-/// Normalizes a user-typed room code (trims whitespace, uppercases, keeps A-Z / 0-9 / '-').
+/// Normalizes an internal room code (trims whitespace, uppercases, keeps A-Z / 0-9 / '-').
 pub fn normalize_room_code(input: &str) -> String {
     input
         .trim()
@@ -212,9 +200,7 @@ mod tests {
     }
 
     #[test]
-    fn room_code_generation_and_normalization() {
-        let code = generate_room_code();
-        assert!(code.contains('-'));
-        assert_eq!(normalize_room_code("  groove-42! "), "GROOVE-42");
+    fn room_code_normalization() {
+        assert_eq!(normalize_room_code("  pbeef! "), "PBEEF");
     }
 }

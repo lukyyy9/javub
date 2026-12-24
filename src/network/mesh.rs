@@ -28,10 +28,7 @@ use tokio::sync::{mpsc, watch};
 use tracing::{debug, error, info, warn};
 
 use crate::audio::output::{AudioOutCommand, AudioOutRouter};
-use crate::config::normalize_room_code;
-use crate::network::invite::{
-    JamInvite, UpnpMappingGuard, derive_fallback_secret, is_global_unicast_ipv6, setup_host_nat,
-};
+use crate::network::invite::{JamInvite, UpnpMappingGuard, is_global_unicast_ipv6, setup_host_nat};
 use crate::network::mux_socket::{
     MuxUdpSocket, bind_dual_stack_tokio, is_relay_addr, relay_peer_id_from_addr, relay_virtual_addr,
 };
@@ -104,17 +101,9 @@ pub enum MeshCommand {
         /// In `local_only` mode, bind `[::1]` instead of `127.0.0.1` to test IPv6 invite flow.
         local_ipv6: bool,
     },
-    /// Joins either a self-contained `JAM2-...` / `JAM-...` invite code (racing LAN + IPv6 + IPv4)
-    /// or falls back to a short room code on an optional external server.
+    /// Joins a self-contained authenticated `JAM2-...` invite code (racing LAN + IPv6 + IPv4).
     JoinInviteCode {
-        invite_or_room: String,
-        fallback_server: Option<String>,
-    },
-    JoinRoom {
-        server_addr: String,
-        room_code: String,
-        /// Optional explicit room secret override (used in auth rejection tests).
-        room_secret_override: Option<[u8; 8]>,
+        invite: String,
     },
     LeaveRoom,
     /// Test helper: blocks direct non-relayed QUIC packets to exercise automatic relay fallback.
@@ -184,35 +173,9 @@ impl MeshController {
         });
     }
 
-    pub fn join_invite_code(
-        &self,
-        invite_or_room: impl Into<String>,
-        fallback_server: Option<String>,
-    ) {
+    pub fn join_invite_code(&self, invite: impl Into<String>) {
         let _ = self.cmd_tx.send(MeshCommand::JoinInviteCode {
-            invite_or_room: invite_or_room.into(),
-            fallback_server,
-        });
-    }
-
-    pub fn join_room(&self, server_addr: impl Into<String>, room_code: impl Into<String>) {
-        let _ = self.cmd_tx.send(MeshCommand::JoinRoom {
-            server_addr: server_addr.into(),
-            room_code: room_code.into(),
-            room_secret_override: None,
-        });
-    }
-
-    pub fn join_room_with_secret(
-        &self,
-        server_addr: impl Into<String>,
-        room_code: impl Into<String>,
-        secret: [u8; 8],
-    ) {
-        let _ = self.cmd_tx.send(MeshCommand::JoinRoom {
-            server_addr: server_addr.into(),
-            room_code: room_code.into(),
-            room_secret_override: Some(secret),
+            invite: invite.into(),
         });
     }
 
@@ -836,10 +799,7 @@ async fn run_mesh_coordinator(
                 ));
             }
 
-            MeshCommand::JoinInviteCode {
-                invite_or_room,
-                fallback_server,
-            } => {
+            MeshCommand::JoinInviteCode { invite } => {
                 if let Some(prev) = room_session.take() {
                     leave_active_room(&prev, node.as_ref(), &state, &active_room_secret).await;
                 }
@@ -852,117 +812,27 @@ async fn run_mesh_coordinator(
                     continue;
                 };
 
-                if let Some(invite) = JamInvite::decode(&invite_or_room) {
-                    let is_v6 = p2p.mux_socket.is_dual_stack_v6();
-                    let candidates: Vec<SocketAddr> = invite
-                        .candidate_server_addrs()
-                        .into_iter()
-                        .filter(|a| is_v6 || a.is_ipv4())
-                        .collect();
-                    if candidates.is_empty() {
-                        state.set_status("Invite code contains no reachable address");
-                        continue;
-                    }
-                    if let Ok(mut g) = active_room_secret.write() {
-                        *g = Some(invite.room_secret);
-                    }
-                    state.set_shareable_invite(Some(invite.encode()));
-                    state.set_host_reachability(HostReachability::NotHosting);
-                    state.set_status("Connecting to Jam Room...");
-                    room_session = Some(start_room_signaling_session(
-                        rt.clone(),
-                        p2p,
-                        state.clone(),
-                        audio_out_router.clone(),
-                        active_peers.clone(),
-                        next_slot_id.clone(),
-                        room_directory.clone(),
-                        dialing_peers.clone(),
-                        active_room_secret.clone(),
-                        candidates,
-                        invite.room_code(),
-                    ));
-                } else {
-                    // Fallback: short Room Code on an explicit external server.
-                    let code = normalize_room_code(&invite_or_room);
-                    let Some(srv) = fallback_server.filter(|s| !s.trim().is_empty()) else {
-                        state.set_status(
-                            "Invalid invite code (expected JAM2-... or configure a Room Server)",
-                        );
-                        continue;
-                    };
-                    if code.is_empty() {
-                        state.set_status("Enter a valid Invite or Room Code");
-                        continue;
-                    }
-                    let candidates =
-                        resolve_server_candidates(&srv, p2p.mux_socket.is_dual_stack_v6()).await;
-                    if candidates.is_empty() {
-                        state.set_status(format!("Cannot resolve room server: {srv}"));
-                        continue;
-                    }
-                    if let Ok(mut g) = active_room_secret.write() {
-                        *g = Some(derive_fallback_secret(&code));
-                    }
-                    state.set_shareable_invite(Some(code.clone()));
-                    state.set_host_reachability(HostReachability::NotHosting);
-                    state.set_status(format!("Joining room {code}..."));
-                    room_session = Some(start_room_signaling_session(
-                        rt.clone(),
-                        p2p,
-                        state.clone(),
-                        audio_out_router.clone(),
-                        active_peers.clone(),
-                        next_slot_id.clone(),
-                        room_directory.clone(),
-                        dialing_peers.clone(),
-                        active_room_secret.clone(),
-                        candidates,
-                        code,
-                    ));
-                }
-            }
-
-            MeshCommand::JoinRoom {
-                server_addr,
-                room_code,
-                room_secret_override,
-            } => {
-                if let Some(prev) = room_session.take() {
-                    leave_active_room(&prev, node.as_ref(), &state, &active_room_secret).await;
-                }
-                if let Some(prev_host) = hosted_server.take() {
-                    stop_hosted_server(prev_host, &state).await;
-                }
-
-                let code = normalize_room_code(&room_code);
-                if code.is_empty() {
-                    state.set_status("Enter a valid Room Code");
-                    continue;
-                }
-
-                let Some(p2p) = node.clone() else {
-                    state.set_status("Local QUIC endpoint not started yet");
+                let Some(parsed) = JamInvite::decode(&invite) else {
+                    state.set_status("Invalid invite code (expected JAM2-...)");
                     continue;
                 };
 
-                let candidates =
-                    resolve_server_candidates(&server_addr, p2p.mux_socket.is_dual_stack_v6())
-                        .await;
+                let is_v6 = p2p.mux_socket.is_dual_stack_v6();
+                let candidates: Vec<SocketAddr> = parsed
+                    .candidate_server_addrs()
+                    .into_iter()
+                    .filter(|a| is_v6 || a.is_ipv4())
+                    .collect();
                 if candidates.is_empty() {
-                    state.set_status(format!("Cannot resolve room server: {server_addr}"));
+                    state.set_status("Invite code contains no reachable address");
                     continue;
                 }
-
-                let secret = room_secret_override.unwrap_or_else(|| derive_fallback_secret(&code));
                 if let Ok(mut g) = active_room_secret.write() {
-                    *g = Some(secret);
+                    *g = Some(parsed.room_secret);
                 }
-
-                state.set_shareable_invite(Some(code.clone()));
+                state.set_shareable_invite(Some(parsed.encode()));
                 state.set_host_reachability(HostReachability::NotHosting);
-                state.set_status(format!("Joining room {code}..."));
-
+                state.set_status("Connecting to Jam Room...");
                 room_session = Some(start_room_signaling_session(
                     rt.clone(),
                     p2p,
@@ -974,7 +844,7 @@ async fn run_mesh_coordinator(
                     dialing_peers.clone(),
                     active_room_secret.clone(),
                     candidates,
-                    code,
+                    parsed.room_code(),
                 ));
             }
 
@@ -1024,32 +894,6 @@ async fn run_mesh_coordinator(
             }
         }
     }
-}
-
-/// Resolves a server `host:port` into candidate IPv6 + IPv4 `SocketAddr`s (IPv6 first if dual-stack).
-async fn resolve_server_candidates(server_addr: &str, supports_v6: bool) -> Vec<SocketAddr> {
-    if let Ok(direct) = server_addr.trim().parse::<SocketAddr>() {
-        if supports_v6 || direct.is_ipv4() {
-            return vec![direct];
-        }
-        return Vec::new();
-    }
-    let Ok(addrs) = tokio::net::lookup_host(server_addr).await else {
-        return Vec::new();
-    };
-    let mut v6 = Vec::new();
-    let mut v4 = Vec::new();
-    for a in addrs {
-        if a.is_ipv6() {
-            if supports_v6 && !v6.contains(&a) {
-                v6.push(a);
-            }
-        } else if !v4.contains(&a) {
-            v4.push(a);
-        }
-    }
-    v6.extend(v4);
-    v6
 }
 
 /// Spawns the room heartbeat + roster loop supporting multi-path LAN + IPv6 + IPv4 racing.

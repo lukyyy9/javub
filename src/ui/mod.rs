@@ -91,7 +91,7 @@ impl JamApp {
             VideoCaptureHandle::start(restored_source, state.clone(), video_tx.clone());
 
         let port = state.listen_port.load(Ordering::Relaxed);
-        let invite_input = config.last_room_code.clone();
+        let invite_input = config.last_invite_code.clone();
 
         Self {
             state,
@@ -146,33 +146,27 @@ impl JamApp {
         self.screen = AppScreen::Jam;
     }
 
-    /// Joins either a self-contained `JAM-...` invite code (zero config!) or a custom server room.
+    /// Joins a self-contained authenticated `JAM2-...` invite code.
     fn join_from_input(&mut self) {
         let trimmed = self.invite_input.trim().to_string();
         if trimmed.is_empty() {
-            self.input_error = Some("Paste an Invite Code (example: JAM-XXXX-...)".to_string());
+            self.input_error = Some("Paste an Invite Code (example: JAM2-XXXX-...)".to_string());
             return;
         }
 
-        let is_self_contained = JamInvite::decode(&trimmed).is_some();
-        if !is_self_contained && self.config.signaling_server.trim().is_empty() {
+        if JamInvite::decode(&trimmed).is_none() {
             self.input_error = Some(
-                "Invalid Invite Code — paste the full JAM-... code from your host".to_string(),
+                "Invalid Invite Code — paste the full JAM2-... code from your host".to_string(),
             );
             return;
         }
 
         self.input_error = None;
-        self.config.last_room_code = trimmed.clone();
+        self.config.last_invite_code = trimmed.clone();
         self.config.completed_soundcheck = true;
         self.sync_and_save_config();
 
-        let fallback = if self.config.signaling_server.trim().is_empty() {
-            None
-        } else {
-            Some(self.config.signaling_server.clone())
-        };
-        self.mesh.join_invite_code(trimmed, fallback);
+        self.mesh.join_invite_code(trimmed);
         self.screen = AppScreen::Jam;
     }
 
@@ -558,13 +552,13 @@ impl JamApp {
                         ui.add_space(6.0);
 
                         egui::CollapsingHeader::new(
-                            RichText::new("Advanced (Direct IP / Custom Server)")
+                            RichText::new("Advanced (Direct IP)")
                                 .size(11.5)
                                 .color(Color32::from_rgb(150, 165, 190)),
                         )
                         .default_open(false)
                         .show(ui, |ui| {
-                            ui.label(RichText::new("Direct IP:Port (no room code):").size(11.5));
+                            ui.label(RichText::new("Direct IP:Port (no invite code):").size(11.5));
                             ui.horizontal(|ui| {
                                 ui.add(
                                     egui::TextEdit::singleline(&mut self.peer_addr_input)
@@ -575,23 +569,6 @@ impl JamApp {
                                     self.connect_peer_from_input();
                                 }
                             });
-
-                            ui.add_space(6.0);
-                            ui.label(
-                                RichText::new("Optional External Room Server (for short codes):")
-                                    .size(11.0)
-                                    .color(Color32::from_rgb(140, 152, 175)),
-                            );
-                            if ui
-                                .add(
-                                    egui::TextEdit::singleline(&mut self.config.signaling_server)
-                                        .desired_width((card_w - 56.0).max(180.0))
-                                        .hint_text("e.g. jam.yourdomain.com:4444"),
-                                )
-                                .changed()
-                            {
-                                self.config.save();
-                            }
                         });
                     });
                 });

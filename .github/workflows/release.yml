@@ -49,11 +49,32 @@ jobs:
             libxkbcommon-dev libwayland-dev libgtk-3-dev \
             libx11-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
 
-      - name: Check formatting & Clippy
+      - name: Configure LLVM / libclang for Windows ASIO bindings
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (Test-Path "C:\Program Files\LLVM\bin\libclang.dll") {
+            echo "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> $env:GITHUB_ENV
+          } else {
+            choco install llvm --yes --no-progress
+            echo "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> $env:GITHUB_ENV
+          }
+
+      - name: Check formatting & Clippy (macOS / Linux)
+        if: runner.os != 'Windows'
         run: cargo clippy --all-targets -- -D warnings
 
-      - name: Run unit tests
+      - name: Check formatting & Clippy (Windows + ASIO)
+        if: runner.os == 'Windows'
+        run: cargo clippy --all-targets --features asio -- -D warnings
+
+      - name: Run unit tests (macOS / Linux)
+        if: runner.os != 'Windows'
         run: cargo test --lib
+
+      - name: Run unit tests (Windows + ASIO)
+        if: runner.os == 'Windows'
+        run: cargo test --lib --features asio
 
       - name: Bundle macOS (.app + .dmg)
         if: runner.os == 'macOS'

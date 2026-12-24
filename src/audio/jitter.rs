@@ -133,10 +133,16 @@ impl JitterBuffer {
     }
 
     /// Hot-update the target jitter depth from the UI without reallocating.
+    /// Re-primes once immediately when increasing target depth so extra headroom takes effect
+    /// in ~1.3 ms rather than waiting for the clock-drift resampler to slowly build it.
     #[inline]
     pub fn set_target_frames(&mut self, target: usize) {
         let clamped = clamp_target(target);
+        let grew = clamped > self.target_frames;
         self.target_frames = clamped;
+        if grew && self.buffered_count < self.target_frames {
+            self.primed = false;
+        }
         self.enforce_overrun_limit();
     }
 
@@ -317,6 +323,11 @@ impl JitterBuffer {
             self.target_frames += 1;
             self.auto_window_underruns = 0;
             self.auto_window_ticks = 0;
+            // Re-prime once so the extra frame of headroom is built immediately (~1.3 ms)
+            // instead of waiting many seconds for the slow clock-drift resampler to accumulate it.
+            if self.buffered_count < self.target_frames {
+                self.primed = false;
+            }
         }
     }
 
@@ -750,15 +761,24 @@ mod tests {
         let _ = jb.pop(); // 0
         let _ = jb.pop(); // 1 missing -> underrun #1
         let _ = jb.pop(); // 2
-        let _ = jb.pop(); // 3 missing -> underrun #2 -> auto step up to 4!
+        let _ = jb.pop(); // 3 missing -> underrun #2 -> auto step up to 4 and immediate re-prime!
         assert_eq!(jb.target_frames(), 4);
+        assert!(
+            !jb.is_primed(),
+            "Stepping up target must re-prime once immediately to build headroom"
+        );
 
-        // Feed a long clean streak (~6s) and verify auto-jitter relaxes back down to 3
+        // Feed 3 more frames (total buffered = 4 with seq 4 still queued) -> immediately primed at 4!
         let mut seq = 5u32;
-        for _ in 0..4 {
+        for _ in 0..3 {
             jb.push(seq, constant_frame(50), false);
             seq += 1;
         }
+        assert_eq!(jb.buffered_frames(), 4);
+        let _ = jb.pop();
+        assert!(jb.is_primed());
+
+        // Feed a long clean streak (~6s) and verify auto-jitter relaxes back down to 3
         for _ in 0..(AUTO_RELAX_CLEAN_STREAK + 10) {
             jb.push(seq, constant_frame(50), false);
             seq += 1;

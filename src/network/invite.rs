@@ -1,12 +1,11 @@
-//! Self-contained Jam Invite Codes (Dual-Stack IPv4 + IPv6 + Room Auth Secret),
+//! Self-contained Jam Invite Codes (Dual-Stack IPv4 + IPv6 + 64-bit Room Auth Secret),
 //! pure-Rust RFC 5389 IPv4 & IPv6 STUN public IP discovery, and automatic UPnP IGD port forwarding.
 //!
 //! Enables a 100% zero-Docker, zero-command, zero-third-party-server Host experience:
 //! - Discovers Public IPv4 (UPnP + STUN), LAN IPv4, AND Global IPv6 (local interface + IPv6 STUN)
 //!   so ISPs with shared/restricted IPv4 port ranges (such as Free) connect directly over IPv6!
-//! - Embeds a 64-bit cryptographic `room_secret` into the `JAM2-...` invite code (never sent to
-//!   any signaling/relay server) for true end-to-end mutual peer authentication.
-//! - Backward-compatible with legacy `JAM-...` v1 invite codes.
+//! - Embeds a mandatory 64-bit random cryptographic `room_secret` into the `JAM2-...` invite code
+//!   (never sent to any signaling/relay server) for true end-to-end mutual peer authentication.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket as StdUdpSocket};
 use std::time::Duration;
@@ -19,9 +18,6 @@ use tracing::{debug, info, warn};
 
 /// Crockford Base32 alphabet (omits confusing I, L, O, U).
 const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-
-/// Binary length of a legacy v1 `JamInvite`: 4B public IPv4 + 2B port + 4B LAN IPv4 + 2B room PIN.
-const INVITE_V1_RAW_LEN: usize = 12;
 
 const FLAG_HAS_PUB_V4: u8 = 0x01;
 const FLAG_HAS_LAN_V4: u8 = 0x02;
@@ -184,7 +180,7 @@ impl JamInvite {
         out
     }
 
-    /// Decodes either a v2 (`JAM2-...`) or legacy v1 (`JAM-...`) invite code
+    /// Decodes a v2 (`JAM2-...`) authenticated invite code
     /// (case-insensitive, ignores spaces/dashes, Crockford tolerant).
     pub fn decode(input: &str) -> Option<Self> {
         let trimmed = input.trim();
@@ -194,19 +190,14 @@ impl JamInvite {
             .unwrap_or(trimmed);
 
         let upper = stripped.to_ascii_uppercase();
-        if let Some(body) = upper.strip_prefix("JAM2-") {
-            return Self::decode_v2(body);
-        }
-        if let Some(body) = upper.strip_prefix("JAM-") {
-            return Self::decode_v1(body);
-        }
-        None
+        let body = upper.strip_prefix("JAM2-")?;
+        Self::decode_v2(body)
     }
 
     fn decode_v2(body: &str) -> Option<Self> {
         let raw = decode_crockford(body)?;
-        // Minimum: flags(1) + pin(2) + local_port(2) + crc8(1) = 6 bytes.
-        if raw.len() < 6 {
+        // Minimum: flags(1) + pin(2) + local_port(2) + room_secret(8) + crc8(1) = 14 bytes.
+        if raw.len() < 14 {
             return None;
         }
         let expected_crc = *raw.last()?;
@@ -216,21 +207,20 @@ impl JamInvite {
         }
 
         let flags = payload[0];
+        if (flags & FLAG_HAS_SECRET) == 0 {
+            return None;
+        }
+
         let pin = u16::from_be_bytes([payload[1], payload[2]]);
         let local_port = u16::from_be_bytes([payload[3], payload[4]]);
         let mut pos = 5usize;
 
-        let room_secret = if (flags & FLAG_HAS_SECRET) != 0 {
-            if pos + 8 > payload.len() {
-                return None;
-            }
-            let mut sec = [0u8; 8];
-            sec.copy_from_slice(&payload[pos..pos + 8]);
-            pos += 8;
-            sec
-        } else {
-            derive_fallback_secret(&format!("P{pin:04X}"))
-        };
+        if pos + 8 > payload.len() {
+            return None;
+        }
+        let mut room_secret = [0u8; 8];
+        room_secret.copy_from_slice(&payload[pos..pos + 8]);
+        pos += 8;
 
         let (public_ip, ext_ipv4_port) = if (flags & FLAG_HAS_PUB_V4) != 0 {
             if pos + 6 > payload.len() {
@@ -294,46 +284,6 @@ impl JamInvite {
             room_secret,
         })
     }
-
-    fn decode_v1(body: &str) -> Option<Self> {
-        let clean: Vec<u8> = body
-            .bytes()
-            .filter(|&b| b != b'-' && b != b' ' && b != b'\t' && b != b'\n' && b != b'\r')
-            .collect();
-        if clean.len() != 20 {
-            return None;
-        }
-        let raw = decode_crockford_exact(&clean, INVITE_V1_RAW_LEN)?;
-        let public_ip = Ipv4Addr::new(raw[0], raw[1], raw[2], raw[3]);
-        let port = u16::from_be_bytes([raw[4], raw[5]]);
-        let lan_ip = Ipv4Addr::new(raw[6], raw[7], raw[8], raw[9]);
-        let pin = u16::from_be_bytes([raw[10], raw[11]]);
-        if port == 0 {
-            return None;
-        }
-
-        Some(Self {
-            public_ip: (!public_ip.is_unspecified()).then_some(public_ip),
-            ext_ipv4_port: port,
-            lan_ip: (!lan_ip.is_unspecified()).then_some(lan_ip),
-            local_port: port,
-            public_ipv6: None,
-            pin,
-            room_secret: derive_fallback_secret(&format!("P{pin:04X}")),
-        })
-    }
-}
-
-/// Derives a deterministic 8-byte room secret from a normalized short Room Code (for legacy v1
-/// invites or external short-code servers where no random secret is embedded).
-pub fn derive_fallback_secret(room_code: &str) -> [u8; 8] {
-    let digest = ring::digest::digest(
-        &ring::digest::SHA256,
-        format!("jam-kyber-room-secret:{room_code}").as_bytes(),
-    );
-    let mut out = [0u8; 8];
-    out.copy_from_slice(&digest.as_ref()[..8]);
-    out
 }
 
 fn crc8(data: &[u8]) -> u8 {
@@ -724,7 +674,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn jam_invite_v2_dual_stack_and_secret_roundtrip_plus_v1_compat() {
+    fn jam_invite_v2_dual_stack_and_secret_roundtrip_rejects_legacy_and_corrupt() {
         let v6: Ipv6Addr = "2a01:e0a:123:4560::42".parse().unwrap();
         let secret = [0x11, 0x22, 0x33, 0x44, 0xAA, 0xBB, 0xCC, 0xDD];
         let inv = JamInvite::new_dual_stack(
@@ -766,7 +716,7 @@ mod tests {
             assert_eq!(JamInvite::decode(&corrupted), None);
         }
 
-        // Legacy v1 invite code still decodes cleanly!
+        // Legacy weak-secret v1 codes and short room codes are rejected cleanly.
         let v1_raw = [82u8, 64, 128, 19, 0x11, 0x5C, 192, 168, 1, 42, 0xBE, 0xEF];
         let v1_b32 = encode_crockford(&v1_raw);
         let v1_code = format!(
@@ -777,13 +727,7 @@ mod tests {
             &v1_b32[12..16],
             &v1_b32[16..20]
         );
-        let v1_dec = JamInvite::decode(&v1_code).expect("decode legacy v1 invite");
-        assert_eq!(v1_dec.public_ip, Some(Ipv4Addr::new(82, 64, 128, 19)));
-        assert_eq!(v1_dec.lan_ip, Some(Ipv4Addr::new(192, 168, 1, 42)));
-        assert_eq!(v1_dec.local_port, 4444);
-        assert_eq!(v1_dec.pin, 0xBEEF);
-
-        // Non-invite short codes return None cleanly.
+        assert_eq!(JamInvite::decode(&v1_code), None);
         assert_eq!(JamInvite::decode("GROOVE-482"), None);
     }
 

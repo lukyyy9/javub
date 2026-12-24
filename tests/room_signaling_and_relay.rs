@@ -14,6 +14,7 @@ use tokio::sync::watch;
 
 use jam_kyber::audio::output::{AudioOutRouter, RtAudioMixer};
 use jam_kyber::network::init_kyber_crypto;
+use jam_kyber::network::invite::JamInvite;
 use jam_kyber::network::mesh::spawn_mesh;
 use jam_kyber::network::mux_socket::SIG_MAGIC;
 use jam_kyber::network::signaling::{MAX_ROOM_SIZE, SignalMessage, run_rendezvous_server};
@@ -47,7 +48,16 @@ fn room_code_three_musicians_auto_mesh_with_names_audio_and_video() {
         .expect("tokio runtime");
 
     let (srv_addr, srv_stop) = spawn_test_rendezvous(rt.handle());
-    let srv_str = srv_addr.to_string();
+    let invite_code = JamInvite::new_dual_stack(
+        Some(Ipv4Addr::LOCALHOST),
+        srv_addr.port(),
+        Some(Ipv4Addr::LOCALHOST),
+        srv_addr.port(),
+        None,
+        0x4242,
+        [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88],
+    )
+    .encode();
 
     // Musician A: Lucas · Guitar
     let state_a = AppSharedState::new(0x1001, 0);
@@ -86,10 +96,10 @@ fn room_code_three_musicians_auto_mesh_with_names_audio_and_video() {
         std::thread::sleep(Duration::from_millis(15));
     }
 
-    // All three join ONLY using the Room Code "GROOVE-42" (zero manual IPs!).
-    mesh_a.join_room(&srv_str, "groove-42");
-    mesh_b.join_room(&srv_str, "GROOVE-42");
-    mesh_c.join_room(&srv_str, "  GROOVE-42 ");
+    // All three join using the authenticated `JAM2-...` invite code (case/whitespace tolerant).
+    mesh_a.join_invite_code(invite_code.to_ascii_lowercase());
+    mesh_b.join_invite_code(invite_code.clone());
+    mesh_c.join_invite_code(format!("  {invite_code} "));
 
     // Wait for automatic 3-way Full Mesh formation (exact count == 2 per musician, no duplicates).
     let t_mesh = Instant::now();
@@ -239,7 +249,16 @@ fn strict_nat_automatically_falls_back_to_encrypted_udp_relay() {
         .expect("tokio runtime");
 
     let (srv_addr, srv_stop) = spawn_test_rendezvous(rt.handle());
-    let srv_str = srv_addr.to_string();
+    let relay_invite = JamInvite::new_dual_stack(
+        Some(Ipv4Addr::LOCALHOST),
+        srv_addr.port(),
+        Some(Ipv4Addr::LOCALHOST),
+        srv_addr.port(),
+        None,
+        0x9999,
+        [0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98],
+    )
+    .encode();
 
     let state_a = AppSharedState::new(0x4001, 0);
     state_a.set_local_identity("Nina", "Keys");
@@ -270,8 +289,8 @@ fn strict_nat_automatically_falls_back_to_encrypted_udp_relay() {
     mesh_a.set_block_direct_for_test(true);
     mesh_b.set_block_direct_for_test(true);
 
-    mesh_a.join_room(&srv_str, "RELAY-99");
-    mesh_b.join_room(&srv_str, "RELAY-99");
+    mesh_a.join_invite_code(relay_invite.clone());
+    mesh_b.join_invite_code(relay_invite);
 
     // Wait for automatic fallback to encrypted UDP Relay (direct timeout is 2.2s per candidate).
     let t_relay = Instant::now();
@@ -392,9 +411,9 @@ fn self_hosted_invite_code_zero_external_server_three_musicians() {
         "Expected self-contained JAM2-... code, got {invite_code}"
     );
 
-    // 2. Friends B & C join using ONLY that single invite code (fallback_server = None!).
-    mesh_b.join_invite_code(invite_code.clone(), None);
-    mesh_c.join_invite_code(invite_code, None);
+    // 2. Friends B & C join using ONLY that single invite code!
+    mesh_b.join_invite_code(invite_code.clone());
+    mesh_c.join_invite_code(invite_code);
 
     // 3. Verify all 3 automatically form a full P2P mesh with musician names & live audio!
     let t_mesh = Instant::now();
@@ -502,7 +521,7 @@ fn ipv6_dual_stack_self_hosted_invite_and_media_end_to_end() {
     };
     assert!(invite_code.starts_with("JAM2-"));
 
-    mesh_friend.join_invite_code(invite_code, None);
+    mesh_friend.join_invite_code(invite_code);
 
     let t_conn = Instant::now();
     while state_host.peers_snapshot().is_empty() || state_friend.peers_snapshot().is_empty() {
@@ -610,9 +629,6 @@ fn wrong_room_secret_is_cryptographically_rejected() {
         .build()
         .expect("tokio runtime");
 
-    let (srv_addr, srv_stop) = spawn_test_rendezvous(rt.handle());
-    let srv_str = srv_addr.to_string();
-
     let state_a = AppSharedState::new(0x7001, 0);
     state_a.set_local_identity("Host", "Guitar");
     let (_in_a, cons_a) = rtrb::RingBuffer::<AudioFrame>::new(64);
@@ -637,9 +653,22 @@ fn wrong_room_secret_is_cryptographically_rejected() {
         std::thread::sleep(Duration::from_millis(15));
     }
 
-    // Both join the same signaling room, but with DIFFERENT out-of-band room secrets!
-    mesh_a.join_room_with_secret(&srv_str, "AUTH-TEST", [0xAA; 8]);
-    mesh_rogue.join_room_with_secret(&srv_str, "AUTH-TEST", [0xBB; 8]);
+    // Host creates a genuine self-hosted room with random 64-bit room_secret S1.
+    mesh_a.create_hosted_room_local_test();
+    let t_inv = Instant::now();
+    let real_code = loop {
+        if let Some(code) = state_a.shareable_invite() {
+            break code;
+        }
+        assert!(t_inv.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(15));
+    };
+
+    // Rogue knows Host's IP:port + PIN, but tampers/guesses a wrong 64-bit room_secret S2 != S1!
+    let mut forged = JamInvite::decode(&real_code).expect("decode real invite");
+    forged.room_secret[0] ^= 0xFF;
+    let forged_code = forged.encode();
+    mesh_rogue.join_invite_code(forged_code);
 
     // Rogue tries to blast audio immediately while connecting.
     let tone = AudioFrame::new([15_000i16; AUDIO_FRAME_SAMPLES]);
@@ -648,7 +677,7 @@ fn wrong_room_secret_is_cryptographically_rejected() {
         std::thread::sleep(Duration::from_millis(25));
     }
 
-    // Allow handshake + rejection to settle: neither peer should remain authenticated or connected!
+    // Allow handshake + rejection to settle: rogue must never be authenticated or remain connected!
     std::thread::sleep(Duration::from_millis(600));
     let peers_a = state_a.peers_snapshot();
     assert!(
@@ -665,7 +694,6 @@ fn wrong_room_secret_is_cryptographically_rejected() {
 
     mesh_a.shutdown();
     mesh_rogue.shutdown();
-    let _ = srv_stop.send(true);
     std::thread::sleep(Duration::from_millis(50));
 }
 
@@ -680,7 +708,17 @@ fn six_musician_full_mesh_and_eight_musician_room_capacity() {
         .expect("tokio runtime");
 
     let (srv_addr, srv_stop) = spawn_test_rendezvous(rt.handle());
-    let srv_str = srv_addr.to_string();
+    let big_band_invite = JamInvite::new_dual_stack(
+        Some(Ipv4Addr::LOCALHOST),
+        srv_addr.port(),
+        Some(Ipv4Addr::LOCALHOST),
+        srv_addr.port(),
+        None,
+        0x8888,
+        [0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88],
+    );
+    let big_band_code = big_band_invite.encode();
+    let big_band_room = big_band_invite.room_code();
 
     // 1. Verify 6 live musicians form a complete 6-node Full Mesh (5 remote peers each — beyond old 4 cap!).
     let mut states = Vec::new();
@@ -712,7 +750,7 @@ fn six_musician_full_mesh_and_eight_musician_room_capacity() {
     }
 
     for mesh in &meshes {
-        mesh.join_room(&srv_str, "BIG-BAND-8");
+        mesh.join_invite_code(big_band_code.clone());
     }
 
     let t_mesh = Instant::now();
@@ -734,7 +772,7 @@ fn six_musician_full_mesh_and_eight_musician_room_capacity() {
         for pid in [0x8007u16, 0x8008u16, 0x8009u16] {
             let sock = UdpSocket::bind("127.0.0.1:0").await.expect("bind extra");
             let msg = SignalMessage::Join {
-                room_code: "BIG-BAND-8".to_string(),
+                room_code: big_band_room.clone(),
                 peer_id: pid,
                 name: format!("Extra{pid:X}"),
                 instrument: "Horn".to_string(),

@@ -93,65 +93,135 @@ pub fn is_likely_builtin_speakers(name: &str) -> bool {
     KEYWORDS.iter().any(|k| lower.contains(k))
 }
 
-/// Lists all available `cpal` audio input devices on the default host.
+/// Prefix used in UI & config to distinguish Windows ASIO drivers from WASAPI devices.
+#[cfg(all(target_os = "windows", feature = "asio"))]
+const ASIO_PREFIX: &str = "[ASIO] ";
+
+#[cfg(all(target_os = "windows", feature = "asio"))]
+fn asio_host() -> Option<cpal::Host> {
+    cpal::host_from_id(cpal::HostId::Asio).ok()
+}
+
+/// Lists all available `cpal` audio input devices (ASIO + WASAPI on Windows with `asio` feature).
 pub fn list_input_devices() -> Vec<AudioDeviceInfo> {
+    let mut out = Vec::new();
+
+    #[cfg(all(target_os = "windows", feature = "asio"))]
+    if let Some(host) = asio_host()
+        && let Ok(devices) = host.input_devices()
+    {
+        for d in devices {
+            out.push(AudioDeviceInfo {
+                name: format!("{ASIO_PREFIX}{d}"),
+                is_default: false,
+            });
+        }
+    }
+
     let host = cpal::default_host();
     let default_name = host.default_input_device().map(|d| d.to_string());
-    let Ok(devices) = host.input_devices() else {
-        return Vec::new();
-    };
-    devices
-        .map(|d| {
+    if let Ok(devices) = host.input_devices() {
+        for d in devices {
             let name = d.to_string();
             let is_default = default_name.as_deref() == Some(name.as_str());
-            AudioDeviceInfo { name, is_default }
-        })
-        .collect()
+            out.push(AudioDeviceInfo { name, is_default });
+        }
+    }
+    out
 }
 
-/// Lists all available `cpal` audio output devices on the default host.
+/// Lists all available `cpal` audio output devices (ASIO + WASAPI on Windows with `asio` feature).
 pub fn list_output_devices() -> Vec<AudioDeviceInfo> {
+    let mut out = Vec::new();
+
+    #[cfg(all(target_os = "windows", feature = "asio"))]
+    if let Some(host) = asio_host()
+        && let Ok(devices) = host.output_devices()
+    {
+        for d in devices {
+            out.push(AudioDeviceInfo {
+                name: format!("{ASIO_PREFIX}{d}"),
+                is_default: false,
+            });
+        }
+    }
+
     let host = cpal::default_host();
     let default_name = host.default_output_device().map(|d| d.to_string());
-    let Ok(devices) = host.output_devices() else {
-        return Vec::new();
-    };
-    devices
-        .map(|d| {
+    if let Ok(devices) = host.output_devices() {
+        for d in devices {
             let name = d.to_string();
             let is_default = default_name.as_deref() == Some(name.as_str());
-            AudioDeviceInfo { name, is_default }
-        })
-        .collect()
+            out.push(AudioDeviceInfo { name, is_default });
+        }
+    }
+    out
 }
 
-/// Resolves an input device by exact name, or falls back to the host default input device.
-pub fn resolve_input_device(name: Option<&str>) -> Result<Device, AudioError> {
+/// Resolves an input device by exact name (supporting `[ASIO] ` prefix on Windows),
+/// or falls back to the host default input device.
+pub fn resolve_input_device(name: Option<&str>) -> Result<(Device, String), AudioError> {
+    #[cfg(all(target_os = "windows", feature = "asio"))]
+    if let Some(target) = name
+        && let Some(raw_name) = target.strip_prefix(ASIO_PREFIX)
+    {
+        if let Some(host) = asio_host()
+            && let Ok(mut devices) = host.input_devices()
+            && let Some(found) = devices.find(|d| d.to_string() == raw_name)
+        {
+            return Ok((found, target.to_string()));
+        }
+        return Err(AudioError::DeviceNotFound(target.to_string()));
+    }
+
     let host = cpal::default_host();
     if let Some(target) = name {
         if let Ok(mut devices) = host.input_devices()
             && let Some(found) = devices.find(|d| d.to_string() == target)
         {
-            return Ok(found);
+            let resolved = found.to_string();
+            return Ok((found, resolved));
         }
         return Err(AudioError::DeviceNotFound(target.to_string()));
     }
-    host.default_input_device().ok_or(AudioError::NoInputDevice)
+    let dev = host
+        .default_input_device()
+        .ok_or(AudioError::NoInputDevice)?;
+    let resolved = dev.to_string();
+    Ok((dev, resolved))
 }
 
-/// Resolves an output device by exact name, or falls back to the host default output device.
-pub fn resolve_output_device(name: Option<&str>) -> Result<Device, AudioError> {
+/// Resolves an output device by exact name (supporting `[ASIO] ` prefix on Windows),
+/// or falls back to the host default output device.
+pub fn resolve_output_device(name: Option<&str>) -> Result<(Device, String), AudioError> {
+    #[cfg(all(target_os = "windows", feature = "asio"))]
+    if let Some(target) = name
+        && let Some(raw_name) = target.strip_prefix(ASIO_PREFIX)
+    {
+        if let Some(host) = asio_host()
+            && let Ok(mut devices) = host.output_devices()
+            && let Some(found) = devices.find(|d| d.to_string() == raw_name)
+        {
+            return Ok((found, target.to_string()));
+        }
+        return Err(AudioError::DeviceNotFound(target.to_string()));
+    }
+
     let host = cpal::default_host();
     if let Some(target) = name {
         if let Ok(mut devices) = host.output_devices()
             && let Some(found) = devices.find(|d| d.to_string() == target)
         {
-            return Ok(found);
+            let resolved = found.to_string();
+            return Ok((found, resolved));
         }
         return Err(AudioError::DeviceNotFound(target.to_string()));
     }
-    host.default_output_device()
-        .ok_or(AudioError::NoOutputDevice)
+    let dev = host
+        .default_output_device()
+        .ok_or(AudioError::NoOutputDevice)?;
+    let resolved = dev.to_string();
+    Ok((dev, resolved))
 }
 
 /// Selects the optimal stream configuration targeting 48 kHz and 64-sample fixed buffer.
@@ -296,13 +366,54 @@ impl AudioEngine {
             router,
         };
 
-        // Start default output stream.
-        if let Err(e) = engine.start_output_stream(None) {
+        // On Windows with ASIO enabled, prefer the default ASIO interface when available and
+        // seamlessly fall back to WASAPI if no ASIO driver is installed or active.
+        #[cfg(all(target_os = "windows", feature = "asio"))]
+        let preferred_asio: Option<String> = asio_host()
+            .and_then(|h| h.default_output_device())
+            .map(|d| format!("{ASIO_PREFIX}{d}"));
+        #[cfg(not(all(target_os = "windows", feature = "asio")))]
+        let preferred_asio: Option<String> = None;
+
+        let mut using_asio = false;
+        if let Some(ref asio_name) = preferred_asio {
+            if engine.start_output_stream(Some(asio_name)).is_ok() {
+                using_asio = true;
+            } else {
+                warn!("ASIO output '{asio_name}' unavailable, falling back to default host");
+            }
+        }
+        if !using_asio && let Err(e) = engine.start_output_stream(None) {
             warn!("Could not start default audio output stream: {e}");
         }
 
-        // Start default input stream.
-        if let Err(e) = engine.start_input_with_producers(None, audio_in_prod, loopback_prod) {
+        // Start default input stream (matching ASIO driver if ASIO output succeeded, else default host).
+        let input_target = if using_asio {
+            preferred_asio.as_deref()
+        } else {
+            None
+        };
+        if let Err(e) =
+            engine.start_input_with_producers(input_target, audio_in_prod, loopback_prod)
+        {
+            if using_asio {
+                warn!("ASIO input unavailable ({e}); falling back to default WASAPI input/output");
+                engine.output_stream = None;
+                let _ = engine.start_output_stream(None);
+                let (fallback_in_prod, fallback_in_cons) =
+                    rtrb::RingBuffer::<AudioFrame>::new(AUDIO_IN_RING_CAPACITY);
+                let (fallback_lb_prod, fallback_lb_cons) =
+                    rtrb::RingBuffer::<AudioFrame>::new(LOOPBACK_RING_CAPACITY);
+                engine.router.send(AudioOutCommand::SetLoopback {
+                    consumer: Some(fallback_lb_cons),
+                });
+                if let Err(e2) =
+                    engine.start_input_with_producers(None, fallback_in_prod, fallback_lb_prod)
+                {
+                    warn!("Could not start fallback audio input stream: {e2}");
+                }
+                return (engine, fallback_in_cons);
+            }
             warn!("Could not start default audio input stream: {e}");
         }
 
@@ -315,8 +426,7 @@ impl AudioEngine {
         net_prod: rtrb::Producer<AudioFrame>,
         loopback_prod: rtrb::Producer<AudioFrame>,
     ) -> Result<(), AudioError> {
-        let device = resolve_input_device(device_name)?;
-        let resolved_name = device.to_string();
+        let (device, resolved_name) = resolve_input_device(device_name)?;
         let (config, sample_format) = select_low_latency_config(&device, true)?;
 
         info!(
@@ -347,8 +457,7 @@ impl AudioEngine {
     }
 
     fn start_output_stream(&mut self, device_name: Option<&str>) -> Result<(), AudioError> {
-        let device = resolve_output_device(device_name)?;
-        let resolved_name = device.to_string();
+        let (device, resolved_name) = resolve_output_device(device_name)?;
         let (config, sample_format) = select_low_latency_config(&device, false)?;
 
         let mixer = self
