@@ -40,10 +40,8 @@ javub/
 │   ├── bundle-macos.sh                # Packages dist/Jam Kyber.app + dist/Jam-Kyber-macOS.dmg
 │   ├── bundle-windows.ps1             # Packages dist/Jam-Kyber-Windows-x64.zip
 │   └── bundle-linux.sh                # Packages dist/Jam-Kyber-Linux-x86_64.tar.gz + .desktop
-├── server-deploy/                     # Optional: Docker / Fly.io deployment for standalone server
 └── src/
     ├── main.rs / lib.rs / config.rs / state.rs / protocol.rs
-    ├── bin/jam-kyber-server.rs        # Optional: standalone dual-stack Rendezvous/Relay server
     ├── audio/                         # mod.rs, input.rs, output.rs, jitter.rs (adaptive resampler)
     ├── network/                       # mod.rs, mesh.rs, mux_socket.rs, signaling.rs, invite.rs
     ├── video/                         # mod.rs, codec.rs, capture.rs, decode.rs, hw_{macos,windows,linux}.rs
@@ -105,11 +103,3 @@ sudo apt-get install -y build-essential pkg-config libasound2-dev libv4l-dev lib
   ./scripts/bundle-linux.sh
   ```
 - **GitHub Actions Auto-Release**: `.github/workflows/release.yml` builds and publishes all 3 installers (`Jam-Kyber-macOS.dmg`, `Jam-Kyber-Windows-x64.zip`, `Jam-Kyber-Linux-x86_64.tar.gz` + `SHA256SUMS.txt`) to **GitHub Releases** automatically (a rolling `latest` build on every push to `main`, and a versioned release on every `v*` tag).
-
-## Optional External Server (For Short Codes / Strict NAT Without UPnP or IPv6)
-
-If no musician has IPv6 or UPnP enabled on their router, you can optionally deploy the standalone dual-stack Rendezvous/Relay server (`server-deploy/Dockerfile` / `server-deploy/fly.toml`, UDP port `4444`) and enter its address under *Advanced (Direct IP / Custom Server)*:
-```bash
-docker build -f server-deploy/Dockerfile -t jam-kyber-server .
-docker run -p 4444:4444/udp jam-kyber-server
-```
