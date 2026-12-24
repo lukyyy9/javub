@@ -38,6 +38,13 @@ if (-not $env:CPAL_ASIO_DIR) {
     }
 }
 
+# Steinberg ASIO SDK 2.3.4+ includes headers relative to the SDK root (e.g. "host/pc/asiolist.h").
+if ($env:CPAL_ASIO_DIR) {
+    $SdkRootPosix = $env:CPAL_ASIO_DIR -replace '\\', '/'
+    if (-not $env:CXXFLAGS) { $env:CXXFLAGS = "-I$SdkRootPosix" }
+    if (-not $env:BINDGEN_EXTRA_CLANG_ARGS) { $env:BINDGEN_EXTRA_CLANG_ARGS = "-I$SdkRootPosix" }
+}
+
 Write-Host "==> Building Windows release binary (with ASIO + WASAPI support)..."
 cargo build --release --features asio --bin jam-kyber
 

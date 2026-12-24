@@ -71,8 +71,13 @@ jobs:
             throw "Failed to locate host/asiodrivers.h after extracting Steinberg ASIO SDK"
           }
           $SdkRoot = Split-Path -Parent $Header.Directory.FullName
+          $SdkRootPosix = $SdkRoot -replace '\\', '/'
           Write-Host "Using CPAL_ASIO_DIR=$SdkRoot"
           echo "CPAL_ASIO_DIR=$SdkRoot" >> $env:GITHUB_ENV
+          # Steinberg ASIO SDK 2.3.4+ includes headers relative to the SDK root (e.g. "host/pc/asiolist.h"),
+          # which asio-sys 0.4.0 omits from its -I list; add SDK root for both MSVC (cc) and bindgen.
+          echo "CXXFLAGS=-I$SdkRootPosix" >> $env:GITHUB_ENV
+          echo "BINDGEN_EXTRA_CLANG_ARGS=-I$SdkRootPosix" >> $env:GITHUB_ENV
 
       - name: Check formatting & Clippy (macOS / Linux)
         if: runner.os != 'Windows'
