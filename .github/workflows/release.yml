@@ -1,4 +1,4 @@
-name: Build & Release Jam Kyber (macOS / Windows / Linux)
+name: Build & Auto-Release Jam Kyber
 
 on:
   push:
@@ -6,6 +6,9 @@ on:
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 env:
   CARGO_TERM_COLOR: always
@@ -20,13 +23,13 @@ jobs:
         include:
           - os: macos-latest
             artifact_name: Jam-Kyber-macOS-arm64
-            artifact_path: jam-kyber/dist/Jam-Kyber-macOS.dmg
+            artifact_path: dist/Jam-Kyber-macOS.dmg
           - os: windows-latest
             artifact_name: Jam-Kyber-Windows-x64
-            artifact_path: jam-kyber/dist/Jam-Kyber-Windows-x64.zip
+            artifact_path: dist/Jam-Kyber-Windows-x64.zip
           - os: ubuntu-24.04
             artifact_name: Jam-Kyber-Linux-x86_64
-            artifact_path: jam-kyber/dist/Jam-Kyber-Linux-x86_64.tar.gz
+            artifact_path: dist/Jam-Kyber-Linux-x86_64.tar.gz
 
     steps:
       - uses: actions/checkout@v4
@@ -35,38 +38,36 @@ jobs:
         with:
           components: clippy, rustfmt
 
+      - uses: Swatinem/rust-cache@v2
+
       - name: Install Linux audio, camera, and GPU build dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            pkg-config libasound2-dev libv4l-dev libclang-dev \
-            libxkbcommon-dev libwayland-dev libgtk-3-dev
+            build-essential pkg-config libasound2-dev libv4l-dev libclang-dev \
+            libxkbcommon-dev libwayland-dev libgtk-3-dev \
+            libx11-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
 
       - name: Check formatting & Clippy
-        working-directory: jam-kyber
         run: cargo clippy --all-targets -- -D warnings
 
       - name: Run unit tests
-        working-directory: jam-kyber
         run: cargo test --lib
 
       - name: Bundle macOS (.app + .dmg)
         if: runner.os == 'macOS'
-        working-directory: jam-kyber
         run: |
           chmod +x scripts/bundle-macos.sh
           ./scripts/bundle-macos.sh
 
       - name: Bundle Windows (.zip)
         if: runner.os == 'Windows'
-        working-directory: jam-kyber
         shell: pwsh
         run: .\scripts\bundle-windows.ps1
 
       - name: Bundle Linux (.tar.gz)
         if: runner.os == 'Linux'
-        working-directory: jam-kyber
         run: |
           chmod +x scripts/bundle-linux.sh
           ./scripts/bundle-linux.sh
@@ -75,3 +76,65 @@ jobs:
         with:
           name: ${{ matrix.artifact_name }}
           path: ${{ matrix.artifact_path }}
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      startsWith(github.ref, 'refs/tags/v') ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download all platform installers
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        working-directory: release-assets
+        run: |
+          sha256sum Jam-Kyber-* > SHA256SUMS.txt
+          ls -lh
+
+      - name: Update rolling `latest` tag (main / manual builds)
+        if: "!startsWith(github.ref, 'refs/tags/v')"
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -f latest "${GITHUB_SHA}"
+          git push -f origin refs/tags/latest
+
+      - name: Publish versioned GitHub Release (v* tags)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          make_latest: true
+          files: release-assets/*
+
+      - name: Publish rolling `latest` GitHub Release (main / manual builds)
+        if: "!startsWith(github.ref, 'refs/tags/v')"
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: "Jam Kyber — Latest Build"
+          prerelease: true
+          make_latest: false
+          body: |
+            Automated cross-platform build from `main` (`${{ github.sha }}`).
+
+            ### Downloads
+            - **macOS (Apple Silicon):** `Jam-Kyber-macOS.dmg` — open the DMG and drag **Jam Kyber.app** into Applications.
+            - **Windows (x64):** `Jam-Kyber-Windows-x64.zip` — unzip and double-click **Jam Kyber.exe**.
+            - **Linux (x86_64):** `Jam-Kyber-Linux-x86_64.tar.gz` — extract and run `./jam-kyber`.
+
+            > To publish a formal versioned release, push a tag like `git tag v0.1.0 && git push origin v0.1.0`.
+          files: release-assets/*

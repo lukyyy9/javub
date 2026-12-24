@@ -26,9 +26,9 @@ Application desktop native cross-platform (**macOS, Windows, Linux**) en Rust pe
 ## Arborescence
 
 ```text
-jam-kyber/
+javub/
 ├── Cargo.toml
-├── .github/workflows/release.yml      # Build & packaging CI (macOS / Windows / Linux)
+├── .github/workflows/release.yml      # Build & auto-release CI (macOS / Windows / Linux)
 ├── scripts/
 │   ├── bundle-macos.sh                # Package dist/Jam Kyber.app + dist/Jam-Kyber-macOS.dmg
 │   ├── bundle-windows.ps1             # Package dist/Jam-Kyber-Windows-x64.zip
@@ -96,7 +96,7 @@ sudo apt-get install -y build-essential pkg-config libasound2-dev libv4l-dev lib
   ```bash
   ./scripts/bundle-linux.sh
   ```
-- **CI GitHub Actions** : `.github/workflows/release.yml` compile et publie automatiquement les 3 packages sur chaque push / tag `v*`.
+- **CI GitHub Actions (Auto-Release)** : `.github/workflows/release.yml` compile et publie automatiquement les 3 installeurs (`Jam-Kyber-macOS.dmg`, `Jam-Kyber-Windows-x64.zip`, `Jam-Kyber-Linux-x86_64.tar.gz` + `SHA256SUMS.txt`) dans l'onglet **Releases** de GitHub (build `latest` sur chaque push sur `main`, et release versionnée sur chaque tag `v*`).
 
 ## Serveur Externe Optionnel (Pour Codes Courts / NAT Strict Sans UPnP)
 

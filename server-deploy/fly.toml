@@ -1,5 +1,5 @@
 # Deploy the Jam Kyber Room Code Rendezvous & UDP Relay server on Fly.io:
-#   cd jam-kyber && fly launch --config server-deploy/fly.toml --dockerfile server-deploy/Dockerfile
+#   fly launch --config server-deploy/fly.toml --dockerfile server-deploy/Dockerfile
 #   fly ips allocate-v4 --shared=false   # Dedicated IPv4 is required for UDP on Fly.io
 
 app = "jam-kyber-rendezvous"

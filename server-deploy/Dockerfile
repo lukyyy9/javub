@@ -1,5 +1,5 @@
 # Lightweight container for the Jam Kyber Room Code Rendezvous & UDP Relay server.
-# Build from the `jam-kyber/` directory:
+# Build from the repository root:
 #   docker build -f server-deploy/Dockerfile -t jam-kyber-server .
 # Run:
 #   docker run -p 4444:4444/udp jam-kyber-server

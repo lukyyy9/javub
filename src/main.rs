@@ -5,6 +5,8 @@
 //! `jam-kyber --port 5000 --name "Lucas" --instrument "Guitar" --server 127.0.0.1:4444 --room GROOVE-42`
 //! `jam-kyber --port 5001 --peer 127.0.0.1:5000`
 
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use std::net::SocketAddr;
 
 use tracing::{info, warn};

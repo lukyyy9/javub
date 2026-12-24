@@ -17,7 +17,7 @@ use openh264::encoder::{
     RateControlMode, UsageType,
 };
 use openh264::formats::{RgbaSliceU8, YUVBuffer, YUVSource};
-use tracing::{info, warn};
+use tracing::info;
 
 use crate::video::{VIDEO_FPS, VIDEO_KEYFRAME_INTERVAL, VIDEO_TARGET_BITRATE_BPS};
 
@@ -105,7 +105,9 @@ pub fn create_best_encoder(width: u32, height: u32) -> Result<Box<dyn H264VideoE
                 return Ok(Box::new(enc));
             }
             Err(e) => {
-                warn!("VideoToolbox HW encoder unavailable ({e}), falling back to OpenH264 CPU");
+                tracing::warn!(
+                    "VideoToolbox HW encoder unavailable ({e}), falling back to OpenH264 CPU"
+                );
             }
         }
     }
@@ -353,13 +355,19 @@ mod tests {
         let h = VIDEO_HEIGHT as usize;
         let mut rgba = vec![255u8; w * h * 4];
 
-        // 1. Best (HW on macOS) Encoder -> Best (HW on macOS) Decoder
+        // 1. Best (HW on macOS when available, OpenH264 fallback on VMs/sandboxes/Win/Linux)
         let mut best_enc = create_best_encoder(VIDEO_WIDTH, VIDEO_HEIGHT).expect("best encoder");
         let mut best_dec = create_best_decoder().expect("best decoder");
         #[cfg(target_os = "macos")]
         {
-            assert_eq!(best_enc.backend(), CodecBackend::VideoToolboxHw);
-            assert_eq!(best_dec.backend(), CodecBackend::VideoToolboxHw);
+            assert!(matches!(
+                best_enc.backend(),
+                CodecBackend::VideoToolboxHw | CodecBackend::OpenH264Sw
+            ));
+            assert!(matches!(
+                best_dec.backend(),
+                CodecBackend::VideoToolboxHw | CodecBackend::OpenH264Sw
+            ));
         }
 
         // 2. Cross-interop: Best Encoder -> OpenH264 SW Decoder (macOS -> Windows/Linux!)

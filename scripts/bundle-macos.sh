@@ -68,7 +68,17 @@ if command -v hdiutil >/dev/null 2>&1; then
     STAGING="$(mktemp -d)"
     cp -R "${APP_BUNDLE}" "${STAGING}/"
     ln -s /Applications "${STAGING}/Applications"
-    hdiutil create -volname "${APP_NAME}" -srcfolder "${STAGING}" -ov -format UDZO "${DMG_PATH}"
+    for attempt in 1 2 3; do
+        if hdiutil create -volname "${APP_NAME}" -srcfolder "${STAGING}" -ov -format UDZO "${DMG_PATH}"; then
+            break
+        fi
+        if [ "${attempt}" -eq 3 ]; then
+            rm -rf "${STAGING}"
+            exit 1
+        fi
+        echo "    hdiutil busy, retrying (${attempt}/3)..."
+        sleep 2
+    done
     rm -rf "${STAGING}"
 fi
 
