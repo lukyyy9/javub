@@ -1,4 +1,4 @@
-# Jam Kyber
+# Javub 🎸
 
 A cross-platform desktop app (**macOS, Windows, Linux**) for **2 to 8 musicians** to jam together in real time with ultra-low-latency uncompressed PCM audio (< 15 ms excluding network) and 640×360 @ 30 fps video.
 
