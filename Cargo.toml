@@ -2,7 +2,7 @@
 name = "jam-kyber"
 version = "0.1.0"
 edition = "2024"
-description = "Ultra-low-latency P2P audio/video jam desktop application built with Rust, Kyber (QUIC), cpal, rtrb, nokhwa, openh264, and eframe/egui (wgpu)."
+description = "Ultra-low-latency P2P audio/video jam desktop application built with Rust, Iroh (QUIC NAT traversal), cpal, rtrb, nokhwa, VideoToolbox/openh264, and eframe/egui (wgpu)."
 
 [dependencies]
 eframe = { version = "0.38", default-features = false, features = [
@@ -14,12 +14,10 @@ eframe = { version = "0.38", default-features = false, features = [
     "accesskit",
 ] }
 egui = "0.38"
-kynet = { git = "https://gitlab.com/kyber/core/kymux.git", package = "kynet", features = ["kynet-quinn"] }
-quinn = "0.11"
+iroh = "1.7"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "io-util", "net"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-igd-next = { version = "0.18", features = ["aio_tokio"] }
 cpal = "0.18"
 rtrb = "0.4"
 nokhwa = { version = "0.10", features = ["input-native"] }
@@ -28,10 +26,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 bytes = "1"
 thiserror = "2"
-rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
 ring = "0.17"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging", "tls12"] }
-socket2 = "0.6"
 rand = "0.10"
 
 [features]

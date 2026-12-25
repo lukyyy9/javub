@@ -135,7 +135,9 @@ fn render_peer_strip(
                             .size(10.5)
                             .color(Color32::from_rgb(241, 196, 15)),
                     )
-                    .on_hover_text("Connected via encrypted UDP relay (NAT firewall fallback)");
+                    .on_hover_text(
+                        "Currently via encrypted Iroh relay — upgrading to Direct P2P automatically",
+                    );
                 }
                 if verified {
                     ui.label(
@@ -143,7 +145,7 @@ fn render_peer_strip(
                             .size(10.0)
                             .color(Color32::from_rgb(46, 204, 113)),
                     )
-                    .on_hover_text("Mutually authenticated TLS 1.3 + channel-bound room proof");
+                    .on_hover_text("Mutually authenticated Ed25519 + channel-bound room HMAC");
                 }
                 if rtt_ms > 0.0 {
                     ui.label(
@@ -322,12 +324,21 @@ fn render_peer_strip(
                 }
                 if !verified {
                     ui.label(
-                        RichText::new("· Unpinned")
+                        RichText::new("· Direct")
                             .monospace()
                             .size(10.0)
                             .color(Color32::from_rgb(241, 196, 15)),
                     )
-                    .on_hover_text("Direct IP connection without certificate hash pinning");
+                    .on_hover_text("Direct P2P connection without room secret");
+                }
+                let path_label = peer.active_path();
+                if !path_label.is_empty() {
+                    ui.label(
+                        RichText::new(format!("· {path_label}"))
+                            .monospace()
+                            .size(9.5)
+                            .color(Color32::from_rgb(125, 140, 165)),
+                    );
                 }
             });
         }

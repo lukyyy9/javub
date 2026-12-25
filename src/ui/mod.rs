@@ -1,23 +1,23 @@
 //! Main `eframe` / `egui` Desktop Application (`wgpu` backend, 60 Hz refresh).
 //!
-//! Two-screen Musician-First workflow — zero Docker, zero terminal, zero manual servers:
+//! Two-screen Musician-First workflow — 1-click P2P over Iroh:
 //! 1. **Lobby & Soundcheck Screen**: Musician Name + Instrument, Guided Soundcheck (live mic
 //!    signal detection, "Test Headphones" chord, automatic Bluetooth & speaker warnings, Direct
-//!    Monitor reminder), and 1-click **Create Jam Room** (auto-hosts embedded server + UPnP +
-//!    STUN -> self-contained `JAM-...` invite code) or **Join Room**.
+//!    Monitor reminder), and 1-click **Create Jam Room** (auto-hosts embedded coordinator over
+//!    Iroh with automatic NAT traversal -> self-contained `JAM3-...` invite code) or **Join Room**.
 //! 2. **Jam Studio Screen**: Full-bleed GPU Video Grid, Invite Code pill + auto-copy button +
-//!    UPnP reachability badge, `M` hotkey mute, clean bottom Mixer Console (`Tight`/`Auto`/`Safe`),
-//!    toggleable Tech Stats, and slide-out Audio/Camera drawer.
+//!    Iroh reachability badge, `M` hotkey mute, clean bottom Mixer Console (`Tight`/`Auto`/`Safe`),
+//!    toggleable Tech Stats, Connection Logs modal, and slide-out Audio/Camera drawer.
 
 pub mod mixer;
 pub mod video_grid;
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use egui::{Color32, CornerRadius, ProgressBar, RichText, Stroke, Vec2};
+use iroh::{EndpointAddr, EndpointId};
 use tokio::sync::mpsc;
 
 use crate::audio::{
@@ -58,12 +58,14 @@ pub struct JamApp {
     // Screen & UI state.
     screen: AppScreen,
     show_settings_drawer: bool,
+    show_logs_window: bool,
     invite_input: String,
     port_input: String,
-    peer_addr_input: String,
-    peer_cert_hash_input: String,
+    peer_id_input: String,
     input_error: Option<String>,
     copied_feedback_until: Option<Instant>,
+    id_copied_until: Option<Instant>,
+    logs_copied_until: Option<Instant>,
     auto_copy_pending: bool,
     mic_signal_verified: bool,
 }
@@ -111,12 +113,14 @@ impl JamApp {
                 AppScreen::Lobby
             },
             show_settings_drawer: false,
+            show_logs_window: false,
             invite_input,
             port_input: port.to_string(),
-            peer_addr_input: "127.0.0.1:5001".to_string(),
-            peer_cert_hash_input: String::new(),
+            peer_id_input: String::new(),
             input_error: None,
             copied_feedback_until: None,
+            id_copied_until: None,
+            logs_copied_until: None,
             auto_copy_pending: false,
             mic_signal_verified: false,
         }
@@ -136,7 +140,7 @@ impl JamApp {
         self.config.save();
     }
 
-    /// 1-click zero-setup Host: starts embedded Rendezvous + UPnP + STUN right inside this app!
+    /// 1-click zero-setup Host: starts embedded room coordinator over Iroh right inside this app.
     fn create_hosted_room(&mut self) {
         self.input_error = None;
         self.config.completed_soundcheck = true;
@@ -146,17 +150,17 @@ impl JamApp {
         self.screen = AppScreen::Jam;
     }
 
-    /// Joins a self-contained authenticated `JAM2-...` invite code.
+    /// Joins a self-contained authenticated `JAM3-...` invite code.
     fn join_from_input(&mut self) {
         let trimmed = self.invite_input.trim().to_string();
         if trimmed.is_empty() {
-            self.input_error = Some("Paste an Invite Code (example: JAM2-XXXX-...)".to_string());
+            self.input_error = Some("Paste an Invite Code (example: JAM3-...)".to_string());
             return;
         }
 
         if JamInvite::decode(&trimmed).is_none() {
             self.input_error = Some(
-                "Invalid Invite Code — paste the full JAM2-... code from your host".to_string(),
+                "Invalid Invite Code — paste the full JAM3-... code from your host".to_string(),
             );
             return;
         }
@@ -177,22 +181,16 @@ impl JamApp {
     }
 
     fn connect_peer_from_input(&mut self) {
-        let trimmed = self.peer_addr_input.trim();
-        match trimmed.parse::<SocketAddr>() {
-            Ok(addr) => {
+        let trimmed = self.peer_id_input.trim();
+        match trimmed.parse::<EndpointId>() {
+            Ok(id) => {
                 self.sync_and_save_config();
-                let hash = self.peer_cert_hash_input.trim();
-                let cert_hash = if hash.is_empty() {
-                    None
-                } else {
-                    Some(hash.to_string())
-                };
-                self.mesh.connect_peer(addr, cert_hash);
+                self.mesh.connect_endpoint(EndpointAddr::new(id));
                 self.input_error = None;
                 self.screen = AppScreen::Jam;
             }
             Err(_) => {
-                self.input_error = Some("Invalid IP:Port (example: 127.0.0.1:5001)".to_string());
+                self.input_error = Some("Invalid Iroh Endpoint ID (64-char hex)".to_string());
             }
         }
     }
@@ -493,7 +491,7 @@ impl JamApp {
                         ui.add_space(6.0);
                         ui.label(
                             RichText::new(
-                                "Hosts the room right inside your app (automatic IPv6 + router UPnP + LAN) and copies an authenticated Invite Code for your bandmates.",
+                                "Hosts the room right inside your app with automatic Internet NAT traversal (Iroh P2P hole-punching + encrypted relay fallback) and copies an authenticated Invite Code for your bandmates.",
                             )
                             .size(11.5)
                             .color(Color32::from_rgb(140, 152, 175)),
@@ -517,7 +515,7 @@ impl JamApp {
                                 egui::TextEdit::singleline(&mut self.invite_input)
                                     .desired_width((card_w - 138.0).max(160.0))
                                     .font(egui::FontId::monospace(13.0))
-                                    .hint_text("Paste JAM2-... invite code"),
+                                    .hint_text("Paste JAM3-... invite code"),
                             );
                             if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                                 do_join = true;
@@ -552,18 +550,20 @@ impl JamApp {
                         ui.add_space(6.0);
 
                         egui::CollapsingHeader::new(
-                            RichText::new("Advanced (Direct IP)")
+                            RichText::new("Advanced (Direct Peer ID)")
                                 .size(11.5)
                                 .color(Color32::from_rgb(150, 165, 190)),
                         )
                         .default_open(false)
                         .show(ui, |ui| {
-                            ui.label(RichText::new("Direct IP:Port (no invite code):").size(11.5));
+                            ui.label(
+                                RichText::new("Direct Iroh Endpoint ID (no invite code):").size(11.5),
+                            );
                             ui.horizontal(|ui| {
                                 ui.add(
-                                    egui::TextEdit::singleline(&mut self.peer_addr_input)
+                                    egui::TextEdit::singleline(&mut self.peer_id_input)
                                         .desired_width(175.0)
-                                        .hint_text("192.168.1.42:5000 or [::1]:5000"),
+                                        .hint_text("Peer EndpointId..."),
                                 );
                                 if ui.button("Connect").clicked() {
                                     self.connect_peer_from_input();
@@ -575,11 +575,20 @@ impl JamApp {
 
                 ui.add_space(14.0);
                 ui.vertical_centered(|ui| {
-                    ui.label(
-                        RichText::new(self.state.status())
-                            .size(11.5)
-                            .color(Color32::from_rgb(130, 145, 168)),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(self.state.status())
+                                .size(11.5)
+                                .color(Color32::from_rgb(130, 145, 168)),
+                        );
+                        ui.separator();
+                        if ui
+                            .selectable_label(self.show_logs_window, "Connection Logs")
+                            .clicked()
+                        {
+                            self.show_logs_window = !self.show_logs_window;
+                        }
+                    });
                 });
             });
         });
@@ -626,11 +635,11 @@ impl JamApp {
 
                     ui.separator();
 
-                    // Invite Code + UPnP Reachability Status + Copy Button.
+                    // Invite Code + Iroh Reachability Status + Copy Button.
                     if reachability == HostReachability::SettingUp {
                         paint_status_dot(ui, Color32::from_rgb(241, 196, 15));
                         ui.label(
-                            RichText::new("Opening router port (UPnP)...")
+                            RichText::new("Connecting to Iroh relay...")
                                 .size(12.0)
                                 .color(Color32::from_rgb(241, 196, 15)),
                         );
@@ -639,34 +648,31 @@ impl JamApp {
                             HostReachability::InternetAndLan => {
                                 paint_status_dot(ui, Color32::from_rgb(46, 204, 113));
                                 ui.label(
-                                    RichText::new("Internet + LAN")
+                                    RichText::new("Internet + LAN (Iroh)")
                                         .size(11.5)
                                         .color(Color32::from_rgb(46, 204, 113)),
                                 )
                                 .on_hover_text(
-                                    "Router UPnP port is open (IPv4/IPv6) -- bandmates can join from Internet or same Wi-Fi.",
+                                    "Iroh P2P active with automatic IPv4/IPv6 hole-punching and encrypted relay fallback — bandmates can join from anywhere with zero router setup.",
                                 );
                             }
                             HostReachability::InternetIpv6AndLan => {
                                 paint_status_dot(ui, Color32::from_rgb(46, 204, 113));
                                 ui.label(
-                                    RichText::new("Internet (IPv6) + LAN")
+                                    RichText::new("IPv6 + LAN")
                                         .size(11.5)
                                         .color(Color32::from_rgb(46, 204, 113)),
-                                )
-                                .on_hover_text(
-                                    "Direct global IPv6 is active -- bypasses shared IPv4 / router UPnP limits for Internet jams.",
                                 );
                             }
                             HostReachability::LanOnly => {
                                 paint_status_dot(ui, Color32::from_rgb(241, 196, 15));
                                 ui.label(
-                                    RichText::new("LAN Ready (UPnP off)")
+                                    RichText::new("LAN Ready (Relay offline)")
                                         .size(11.5)
                                         .color(Color32::from_rgb(241, 196, 15)),
                                 )
                                 .on_hover_text(
-                                    "Works on same Wi-Fi/LAN. For Internet play, enable IPv6 or UPnP on your router, or let a bandmate click Create Jam Room.",
+                                    "Iroh relay is offline right now — works on same Wi-Fi/LAN. Check your internet connection or open Logs for details.",
                                 );
                             }
                             _ => {
@@ -714,10 +720,9 @@ impl JamApp {
                                 Some(Instant::now() + Duration::from_secs(2));
                         }
                     } else {
-                        let port = self.state.listen_port.load(Ordering::Relaxed);
                         paint_status_dot(ui, Color32::from_rgb(46, 204, 113));
                         ui.label(
-                            RichText::new(format!("Direct QUIC :{port}"))
+                            RichText::new("Iroh P2P Direct")
                                 .monospace()
                                 .size(12.0)
                                 .color(Color32::from_rgb(46, 204, 113)),
@@ -779,6 +784,14 @@ impl JamApp {
                         }
 
                         if ui
+                            .selectable_label(self.show_logs_window, "Logs")
+                            .on_hover_text("Open live network & NAT diagnostic logs")
+                            .clicked()
+                        {
+                            self.show_logs_window = !self.show_logs_window;
+                        }
+
+                        if ui
                             .selectable_label(self.show_settings_drawer, "Audio / Cam")
                             .clicked()
                         {
@@ -833,15 +846,15 @@ impl JamApp {
                         ui.add_space(10.0);
                         ui.separator();
                         ui.label(
-                            RichText::new("Direct IP Peer (Optional)")
+                            RichText::new("Direct Peer ID (Optional)")
                                 .strong()
                                 .size(12.0),
                         );
                         ui.horizontal(|ui| {
                             ui.add(
-                                egui::TextEdit::singleline(&mut self.peer_addr_input)
+                                egui::TextEdit::singleline(&mut self.peer_id_input)
                                     .desired_width(160.0)
-                                    .hint_text("127.0.0.1:5001"),
+                                    .hint_text("Iroh EndpointId..."),
                             );
                             if ui.button("Connect").clicked() {
                                 self.connect_peer_from_input();
@@ -864,6 +877,29 @@ impl JamApp {
                         )
                         .default_open(false)
                         .show(ui, |ui| {
+                            if let Some(addr) = self.state.local_endpoint_addr() {
+                                let id_str = addr.id.to_string();
+                                let short_id = id_str[..id_str.len().min(16)].to_string();
+                                let copied_id =
+                                    self.id_copied_until.is_some_and(|t| Instant::now() < t);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!("ID: {short_id}…"))
+                                            .monospace()
+                                            .size(10.5)
+                                            .color(Color32::from_rgb(160, 185, 220)),
+                                    );
+                                    if ui
+                                        .small_button(if copied_id { "Copied!" } else { "Copy ID" })
+                                        .clicked()
+                                    {
+                                        ctx.copy_text(id_str.clone());
+                                        self.id_copied_until =
+                                            Some(Instant::now() + Duration::from_secs(2));
+                                    }
+                                });
+                            }
+
                             ui.horizontal(|ui| {
                                 ui.label("Listen Port:");
                                 ui.add(
@@ -878,12 +914,6 @@ impl JamApp {
                                     self.mesh.start_server(p);
                                 }
                             });
-
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.peer_cert_hash_input)
-                                    .desired_width(240.0)
-                                    .hint_text("Optional SHA-256 cert hash"),
-                            );
 
                             let mut lb = self.state.local_loopback_enabled.load(Ordering::Relaxed);
                             if ui
@@ -949,6 +979,73 @@ impl JamApp {
                 .show(ui, &self.state, &peers, self.config.show_advanced_stats);
         });
     }
+    fn show_logs_modal(&mut self, ctx: &egui::Context) {
+        if !self.show_logs_window {
+            return;
+        }
+        let mut open = self.show_logs_window;
+        egui::Window::new("Connection & Network Logs")
+            .open(&mut open)
+            .default_size([720.0, 360.0])
+            .resizable(true)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let copied = self.logs_copied_until.is_some_and(|t| Instant::now() < t);
+                    let copy_btn = egui::Button::new(
+                        RichText::new(if copied { "Logs Copied!" } else { "Copy Logs" })
+                            .strong()
+                            .size(12.0)
+                            .color(Color32::WHITE),
+                    )
+                    .fill(if copied {
+                        Color32::from_rgb(38, 138, 92)
+                    } else {
+                        Color32::from_rgb(46, 118, 186)
+                    });
+                    if ui.add(copy_btn).clicked() {
+                        ctx.copy_text(self.state.logs_as_text());
+                        self.logs_copied_until = Some(Instant::now() + Duration::from_secs(2));
+                    }
+                    if ui.button("Clear").clicked() {
+                        self.state.clear_logs();
+                    }
+                    if let Some(p) = AppConfig::log_file_path() {
+                        ui.label(
+                            RichText::new(format!("File: {}", p.display()))
+                                .monospace()
+                                .size(10.5)
+                                .color(Color32::from_rgb(135, 148, 170)),
+                        );
+                    }
+                });
+                ui.separator();
+                let lines = self.state.logs_snapshot();
+                egui::ScrollArea::vertical()
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        for line in &lines {
+                            let color = if line.contains("REJECTED")
+                                || line.contains("failed")
+                                || line.contains("timed out")
+                                || line.contains("No reply")
+                            {
+                                Color32::from_rgb(241, 148, 138)
+                            } else if line.contains("[AUTH]")
+                                || line.contains("connected")
+                                || line.contains("Direct P2P")
+                                || line.contains("Relay -> Direct")
+                                || line.contains("Iroh endpoint ready")
+                            {
+                                Color32::from_rgb(130, 224, 170)
+                            } else {
+                                Color32::from_rgb(200, 210, 226)
+                            };
+                            ui.label(RichText::new(line).monospace().size(11.0).color(color));
+                        }
+                    });
+            });
+        self.show_logs_window = open;
+    }
 }
 
 impl eframe::App for JamApp {
@@ -960,6 +1057,7 @@ impl eframe::App for JamApp {
             AppScreen::Lobby => self.show_lobby_screen(ui),
             AppScreen::Jam => self.show_jam_screen(ui),
         }
+        self.show_logs_modal(ui.ctx());
     }
 
     fn on_exit(&mut self) {

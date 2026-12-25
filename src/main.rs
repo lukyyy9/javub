@@ -3,13 +3,12 @@
 //!
 //! Optional CLI flags:
 //! `jam-kyber --host --name "Lucas" --instrument "Guitar"`
-//! `jam-kyber --join JAM2-XXXX-... --name "Alex" --instrument "Bass"`
-//! `jam-kyber --port 5001 --peer 127.0.0.1:5000`
+//! `jam-kyber --join JAM3-XXXX-... --name "Alex" --instrument "Bass"`
+//! `jam-kyber --port 5001 --peer <iroh-endpoint-id>`
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::net::SocketAddr;
-
+use iroh::{EndpointAddr, EndpointId};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
@@ -26,7 +25,7 @@ struct CliArgs {
     instrument: Option<String>,
     invite: Option<String>,
     host: bool,
-    initial_peers: Vec<SocketAddr>,
+    initial_peers: Vec<EndpointId>,
 }
 
 fn parse_cli_args() -> CliArgs {
@@ -63,9 +62,9 @@ fn parse_cli_args() -> CliArgs {
             }
             "--peer" => {
                 if let Some(val) = args.next()
-                    && let Ok(addr) = val.parse::<SocketAddr>()
+                    && let Ok(id) = val.parse::<EndpointId>()
                 {
-                    cli.initial_peers.push(addr);
+                    cli.initial_peers.push(id);
                 }
             }
             _ => {}
@@ -104,6 +103,18 @@ fn main() -> eframe::Result<()> {
     // Generate a random non-zero 16-bit local peer ID for wire packets & deterministic mesh.
     let local_peer_id: u16 = rand::random::<u16>().max(1);
     let state = AppSharedState::new(local_peer_id, listen_port);
+    if let Some(log_path) = AppConfig::log_file_path() {
+        state.attach_log_file(&log_path);
+    }
+    state.log_event(
+        "SYS",
+        format!(
+            "Jam Kyber v{} starting (os={}, arch={}, peer_id={local_peer_id:04X})",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ),
+    );
     state.set_local_identity(&config.musician_name, &config.instrument);
     state.set_default_jitter_preset(config.jitter_preset);
 
@@ -150,8 +161,8 @@ fn main() -> eframe::Result<()> {
         mesh.join_invite_code(invite);
         start_in_jam = true;
     }
-    for peer_addr in cli.initial_peers {
-        mesh.connect_peer(peer_addr, None);
+    for peer_id in cli.initial_peers {
+        mesh.connect_endpoint(EndpointAddr::new(peer_id));
         start_in_jam = true;
     }
 

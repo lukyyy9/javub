@@ -1,12 +1,12 @@
-//! End-to-end P2P Full Mesh loopback integration test over real Kyber QUIC (`kynet`):
-//! - Audio TX -> 140-byte Little-Endian QUIC Datagrams -> Audio RX -> rtrb -> RT JitterBuffer & Mixer
-//! - Video TX -> OpenH264 640x360 -> QUIC Unidirectional Streams -> Video RX -> OpenH264 Decoder -> RGBA UI Slot
+//! End-to-end P2P Full Mesh loopback integration test over real Iroh 1.7 QUIC:
+//! - Audio TX -> 140-byte Little-Endian QUIC Datagrams (`JAM_AUDIO_ALPN`) -> Audio RX -> rtrb -> RT JitterBuffer & Mixer
+//! - Video TX -> OpenH264 640x360 -> Dedicated QUIC Connection (`JAM_VIDEO_ALPN`) -> Video RX -> OpenH264 Decoder -> RGBA UI Slot
 //! - Hot lock-free volume & mute controls + live QUIC RTT telemetry.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use iroh::EndpointAddr;
 use openh264::formats::{RgbaSliceU8, YUVBuffer};
 
 use jam_kyber::audio::output::{AudioOutRouter, RtAudioMixer};
@@ -17,12 +17,6 @@ use jam_kyber::state::AppSharedState;
 use jam_kyber::video::capture::create_h264_encoder;
 use jam_kyber::video::{EncodedVideoFrame, VIDEO_HEIGHT, VIDEO_WIDTH, generate_test_pattern_rgba};
 
-fn pick_free_udp_port() -> u16 {
-    let sock = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
-        .expect("bind ephemeral UDP port");
-    sock.local_addr().unwrap().port()
-}
-
 fn make_tone_frame(amplitude: i16) -> AudioFrame {
     let mut samples = [0i16; AUDIO_FRAME_SAMPLES];
     for (i, s) in samples.iter_mut().enumerate() {
@@ -32,8 +26,24 @@ fn make_tone_frame(amplitude: i16) -> AudioFrame {
     AudioFrame::new(samples)
 }
 
+fn wait_endpoint_addr(state: &AppSharedState) -> EndpointAddr {
+    let t0 = Instant::now();
+    loop {
+        if state.server_running.load(Ordering::Relaxed)
+            && let Some(addr) = state.local_endpoint_addr()
+        {
+            return addr;
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "Iroh local test endpoint did not become ready in time"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
+
 #[test]
-fn kyber_p2p_audio_datagrams_and_video_streams_end_to_end() {
+fn iroh_p2p_audio_datagrams_and_video_streams_end_to_end() {
     init_kyber_crypto();
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -41,13 +51,8 @@ fn kyber_p2p_audio_datagrams_and_video_streams_end_to_end() {
         .build()
         .expect("build tokio runtime");
 
-    let port_a = pick_free_udp_port();
-    let port_b = pick_free_udp_port();
-    let addr_a = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port_a);
-    let addr_b = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port_b);
-
     // Peer A setup
-    let state_a = AppSharedState::new(0xAAAA, port_a);
+    let state_a = AppSharedState::new(0xAAAA, 0);
     let (mut audio_in_prod_a, audio_in_cons_a) = rtrb::RingBuffer::<AudioFrame>::new(64);
     let (router_a, rt_chan_a) = AudioOutRouter::new();
     let mut mixer_a = RtAudioMixer::new(rt_chan_a, state_a.clone(), 2);
@@ -55,36 +60,28 @@ fn kyber_p2p_audio_datagrams_and_video_streams_end_to_end() {
         spawn_mesh(rt.handle(), state_a.clone(), router_a, audio_in_cons_a);
 
     // Peer B setup
-    let state_b = AppSharedState::new(0xBBBB, port_b);
+    let state_b = AppSharedState::new(0xBBBB, 0);
     let (mut audio_in_prod_b, audio_in_cons_b) = rtrb::RingBuffer::<AudioFrame>::new(64);
     let (router_b, rt_chan_b) = AudioOutRouter::new();
     let mut mixer_b = RtAudioMixer::new(rt_chan_b, state_b.clone(), 2);
     let (mesh_b, _video_tx_b, _bridge_b) =
         spawn_mesh(rt.handle(), state_b.clone(), router_b, audio_in_cons_b);
 
-    // Start both Kyber QUIC servers on 127.0.0.1 and connect Peer A -> Peer B.
-    mesh_a.start_server_on_addr(addr_a);
-    mesh_b.start_server_on_addr(addr_b);
+    // Start both offline local-test Iroh endpoints and connect Peer A -> Peer B.
+    mesh_a.start_local_test_endpoint(false);
+    mesh_b.start_local_test_endpoint(false);
 
-    let wait_srv = Instant::now();
-    while !(state_a.server_running.load(Ordering::Relaxed)
-        && state_b.server_running.load(Ordering::Relaxed))
-    {
-        assert!(
-            wait_srv.elapsed() < Duration::from_secs(5),
-            "Kyber servers did not start in time"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    let _addr_a = wait_endpoint_addr(&state_a);
+    let addr_b = wait_endpoint_addr(&state_b);
 
-    mesh_a.connect_peer(addr_b, None);
+    mesh_a.connect_endpoint(addr_b);
 
     // Wait for both peers to register each other in the P2P mesh.
     let wait_conn = Instant::now();
     while state_a.peers_snapshot().is_empty() || state_b.peers_snapshot().is_empty() {
         assert!(
             wait_conn.elapsed() < Duration::from_secs(5),
-            "Kyber QUIC P2P handshake did not complete in time"
+            "Iroh QUIC P2P handshake did not complete in time"
         );
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -92,7 +89,7 @@ fn kyber_p2p_audio_datagrams_and_video_streams_end_to_end() {
     let peer_on_b = state_b.peers_snapshot()[0].clone();
     let peer_on_a = state_a.peers_snapshot()[0].clone();
 
-    // --- 1. Bidirectional Audio over Kyber QUIC Datagrams ---
+    // --- 1. Bidirectional Audio over Iroh QUIC Datagrams ---
     let tone_a = make_tone_frame(16_000);
     let tone_b = make_tone_frame(12_000);
 
@@ -102,14 +99,13 @@ fn kyber_p2p_audio_datagrams_and_video_streams_end_to_end() {
         std::thread::sleep(Duration::from_millis(2));
     }
 
-    // Wait for audio datagrams to arrive on both sides.
     let wait_audio = Instant::now();
     while peer_on_b.net_stats.rx_audio_packets.load(Ordering::Relaxed) < 6
         || peer_on_a.net_stats.rx_audio_packets.load(Ordering::Relaxed) < 6
     {
         assert!(
             wait_audio.elapsed() < Duration::from_secs(5),
-            "Timed out waiting for Kyber QUIC audio datagrams"
+            "Timed out waiting for Iroh QUIC audio datagrams"
         );
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -153,7 +149,7 @@ fn kyber_p2p_audio_datagrams_and_video_streams_end_to_end() {
         "Expected audible mixed PCM signal on Peer A, got peak {max_abs_a}"
     );
 
-    // --- 2. Video over Dedicated Isolated QUIC Connection (`kymux-video`, OpenH264 640x360) ---
+    // --- 2. Video over Dedicated Isolated QUIC Connection (`JAM_VIDEO_ALPN`, OpenH264 640x360) ---
     let wait_vconn = Instant::now();
     while !(peer_on_a
         .net_stats
@@ -192,7 +188,6 @@ fn kyber_p2p_audio_datagrams_and_video_streams_end_to_end() {
         std::thread::sleep(Duration::from_millis(35));
     }
 
-    // Wait for Peer B's dedicated video_rx OpenH264 decoder thread to populate UI VideoFrameSlot.
     let wait_video = Instant::now();
     let mut decoded_ok = false;
     while wait_video.elapsed() < Duration::from_secs(5) {
@@ -221,7 +216,11 @@ fn kyber_p2p_audio_datagrams_and_video_streams_end_to_end() {
     let rtt_us = peer_on_b.net_stats.rtt_us.load(Ordering::Relaxed);
     assert!(
         rtt_us > 0,
-        "Expected live Kyber QUIC RTT > 0 µs, got {rtt_us}"
+        "Expected live Iroh QUIC RTT > 0 µs, got {rtt_us}"
+    );
+    assert!(
+        !peer_on_b.net_stats.is_relayed.load(Ordering::Relaxed),
+        "Loopback P2P connection must be direct, not relayed"
     );
 
     mesh_a.shutdown();
@@ -238,49 +237,37 @@ fn three_musician_full_mesh_mixes_two_remote_peers_simultaneously() {
         .build()
         .expect("build tokio runtime");
 
-    let port_a = pick_free_udp_port();
-    let port_b = pick_free_udp_port();
-    let port_c = pick_free_udp_port();
-    let addr_a = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port_a);
-    let addr_b = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port_b);
-    let addr_c = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port_c);
-
     // Musician A
-    let state_a = AppSharedState::new(0x000A, port_a);
+    let state_a = AppSharedState::new(0x000A, 0);
     let (mut in_a, cons_a) = rtrb::RingBuffer::<AudioFrame>::new(64);
     let (router_a, rt_a) = AudioOutRouter::new();
     let mut mixer_a = RtAudioMixer::new(rt_a, state_a.clone(), 2);
     let (mesh_a, _, _ba) = spawn_mesh(rt.handle(), state_a.clone(), router_a, cons_a);
 
     // Musician B
-    let state_b = AppSharedState::new(0x000B, port_b);
+    let state_b = AppSharedState::new(0x000B, 0);
     let (mut in_b, cons_b) = rtrb::RingBuffer::<AudioFrame>::new(64);
     let (router_b, _rt_b) = AudioOutRouter::new();
     let (mesh_b, _, _bb) = spawn_mesh(rt.handle(), state_b.clone(), router_b, cons_b);
 
     // Musician C
-    let state_c = AppSharedState::new(0x000C, port_c);
+    let state_c = AppSharedState::new(0x000C, 0);
     let (mut in_c, cons_c) = rtrb::RingBuffer::<AudioFrame>::new(64);
     let (router_c, _rt_c) = AudioOutRouter::new();
     let (mesh_c, _, _bc) = spawn_mesh(rt.handle(), state_c.clone(), router_c, cons_c);
 
-    mesh_a.start_server_on_addr(addr_a);
-    mesh_b.start_server_on_addr(addr_b);
-    mesh_c.start_server_on_addr(addr_c);
+    mesh_a.start_local_test_endpoint(false);
+    mesh_b.start_local_test_endpoint(false);
+    mesh_c.start_local_test_endpoint(false);
 
-    let start = Instant::now();
-    while !(state_a.server_running.load(Ordering::Relaxed)
-        && state_b.server_running.load(Ordering::Relaxed)
-        && state_c.server_running.load(Ordering::Relaxed))
-    {
-        assert!(start.elapsed() < Duration::from_secs(5));
-        std::thread::sleep(Duration::from_millis(15));
-    }
+    let _addr_a = wait_endpoint_addr(&state_a);
+    let addr_b = wait_endpoint_addr(&state_b);
+    let addr_c = wait_endpoint_addr(&state_c);
 
     // Full mesh triangle: A -> B, A -> C, B -> C
-    mesh_a.connect_peer(addr_b, None);
-    mesh_a.connect_peer(addr_c, None);
-    mesh_b.connect_peer(addr_c, None);
+    mesh_a.connect_endpoint(addr_b);
+    mesh_a.connect_endpoint(addr_c.clone());
+    mesh_b.connect_endpoint(addr_c);
 
     let wait_mesh = Instant::now();
     while state_a.peers_snapshot().len() < 2

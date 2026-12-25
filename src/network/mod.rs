@@ -1,40 +1,41 @@
-//! Kyber SDK (`kynet`) transport initialization over a single shared dual-stack `MuxUdpSocket`.
+//! Iroh 1.7 P2P QUIC transport layer with automatic NAT traversal (IPv4 + IPv6 UDP hole-punching,
+//! n0 public relays for zero-router-config onboarding, and seamless Relay -> Direct P2P upgrades).
 //!
-//! Improvements over default QUIC settings:
-//! - **Tight Audio Datagram Send Buffer**: `datagram_send_buffer_size = 6 * 140 = 840 B` so stale
-//!   audio datagrams are dropped immediately under congestion rather than queuing ~1 MB behind CWND.
-//! - **Separate Dedicated Video QUIC Connection**: Audio+Control uses ALPN `kymux` while H.264
-//!   video streams use a separate QUIC connection with ALPN `kymux-video` over the exact same UDP
-//!   socket, isolating video congestion control completely from real-time audio.
-//! - **Mutual TLS Identity + Pinning + Channel-Bound HMAC**: Both client and server present X.509
-//!   certificates in TLS 1.3; SHA-256 pinning is enforced during TLS handshake whenever a peer's
-//!   fingerprint is known, and `compute_peer_auth_tag` / `verify_peer_auth_tag` bind both certs
-//!   to the out-of-band `room_secret` (preventing MITM even by a compromised signaling/relay server).
+//! Low-latency & security architecture:
+//! - **Tight Audio Datagram Send Buffer**: `datagram_send_buffer_size = 6 * 140 = 840 B` (~8 ms)
+//!   so stale audio datagrams are dropped under congestion instead of queuing behind CWND.
+//! - **64-Packet Receive Burst Cushion**: `datagram_receive_buffer_size = 64 * 140 = 8960 B`
+//!   matching the 64-slot RT audio ring.
+//! - **Separate Dedicated Video QUIC Connection**: Audio+Control uses `JAM_AUDIO_ALPN`, Room
+//!   coordination uses `JAM_ROOM_ALPN`, and H.264 video runs on a separate congestion-isolated
+//!   QUIC connection (`JAM_VIDEO_ALPN`) so lost video frames never shrink audio's congestion window.
+//! - **True Mutual End-to-End Authentication**: Every connection is cryptographically authenticated
+//!   by Ed25519 `EndpointId` during TLS 1.3 handshake, plus channel-bound HMAC-SHA256 using the
+//!   out-of-band 64-bit `room_secret` inside the `JAM3-...` invite code.
 
 pub mod invite;
 pub mod mesh;
-pub mod mux_socket;
 pub mod signaling;
 
-use std::net::SocketAddr;
-use std::sync::{Arc, Once};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
-use kynet::cert::{Certificate, PrivateKey};
-use kynet::{Connection, ConnectionError};
-use ring::{digest, hmac};
+use iroh::endpoint::{ConnectOptions, Connection, IdleTimeout, QuicTransportConfig, presets};
+use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode};
+use ring::hmac;
 use thiserror::Error;
-use tokio::sync::broadcast;
 use tracing::info;
 
-use crate::network::mux_socket::MuxUdpSocket;
 use crate::protocol::AUDIO_PACKET_SIZE;
 
-/// Primary ALPN for Audio Datagrams + PeerHello control bi-stream (Kyber `kynet` compatible).
-pub const KYMUX_AUDIO_ALPN: &[u8] = b"kymux";
+/// ALPN for Audio Datagrams + PeerHello control bi-stream.
+pub const JAM_AUDIO_ALPN: &[u8] = b"jam-kyber/audio/1";
 
-/// Dedicated ALPN for the isolated Video QUIC connection (separate congestion controller).
-pub const KYMUX_VIDEO_ALPN: &[u8] = b"kymux-video";
+/// ALPN for the separate, congestion-isolated Video QUIC connection.
+pub const JAM_VIDEO_ALPN: &[u8] = b"jam-kyber/video/1";
+
+/// ALPN for the Host's embedded Room Roster signaling coordinator.
+pub const JAM_ROOM_ALPN: &[u8] = b"jam-kyber/room/1";
 
 /// Tight QUIC datagram send buffer (~6 audio frames = ~8 ms max) so audio never queues behind CWND.
 pub const AUDIO_DATAGRAM_SEND_BUFFER_BYTES: usize = 6 * AUDIO_PACKET_SIZE;
@@ -42,53 +43,16 @@ pub const AUDIO_DATAGRAM_SEND_BUFFER_BYTES: usize = 6 * AUDIO_PACKET_SIZE;
 /// Bounded QUIC datagram receive buffer matching the 64-slot RT audio ring (~85.3 ms burst cushion).
 pub const AUDIO_DATAGRAM_RECV_BUFFER_BYTES: usize = 64 * AUDIO_PACKET_SIZE;
 
-static INIT_CRYPTO: Once = Once::new();
-
-/// Ensures Kyber / rustls ring crypto provider is initialized exactly once per process.
-pub fn init_kyber_crypto() {
-    INIT_CRYPTO.call_once(|| {
-        kynet::init_crypto();
-    });
-}
+/// Compatibility initialization hook (iroh installs its ring TLS provider automatically via presets).
+pub fn init_kyber_crypto() {}
 
 #[derive(Debug, Error)]
 pub enum NetworkError {
-    #[error("Kyber QUIC connection error: {0}")]
-    Connection(#[from] ConnectionError),
+    #[error("Iroh bind error: {0}")]
+    Bind(String),
 
-    #[error("TLS certificate generation error: {0}")]
-    CertGen(String),
-
-    #[error("TLS configuration error: {0}")]
-    TlsConfig(String),
-
-    #[error("UDP socket error: {0}")]
-    Io(#[from] std::io::Error),
-}
-
-/// Generated ephemeral self-signed identity for a local Kyber QUIC node.
-pub struct LocalNodeIdentity {
-    pub cert_chain: Vec<Certificate>,
-    pub private_key: PrivateKey,
-    pub key_der: Vec<u8>,
-    pub cert_sha256: [u8; 32],
-    pub cert_sha256_hex: String,
-}
-
-impl LocalNodeIdentity {
-    pub fn clone_private_key(&self) -> PrivateKey {
-        rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
-            self.key_der.clone(),
-        ))
-    }
-}
-
-/// Computes SHA-256 fingerprint of raw DER certificate bytes.
-pub fn cert_sha256_bytes(cert_der: &[u8]) -> [u8; 32] {
-    let d = digest::digest(&digest::SHA256, cert_der);
-    let mut out = [0u8; 32];
-    out.copy_from_slice(d.as_ref());
-    out
+    #[error("Iroh connect error: {0}")]
+    Connect(String),
 }
 
 /// Formats a 32-byte digest as lowercase hex.
@@ -101,7 +65,7 @@ pub fn encode_hex_32(bytes: &[u8; 32]) -> String {
     s
 }
 
-/// Parses a 64-character hex SHA-256 string (ignoring colons, dashes, and whitespace).
+/// Parses a 64-character hex string (ignoring colons, dashes, and whitespace).
 pub fn parse_hex_32(input: &str) -> Option<[u8; 32]> {
     let clean: Vec<u8> = input
         .bytes()
@@ -129,18 +93,18 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-/// Computes a channel-bound HMAC-SHA256 proof binding both peers' TLS 1.3 certificates to the
-/// out-of-band `room_secret` (which is never transmitted to any signaling or relay server).
+/// Computes a channel-bound HMAC-SHA256 proof binding both peers' authenticated Ed25519
+/// `EndpointId`s to the out-of-band 64-bit `room_secret` inside the invite ticket.
 pub fn compute_peer_auth_tag(
     room_secret: &[u8; 8],
-    sender_cert_sha256: &[u8; 32],
-    receiver_cert_sha256: &[u8; 32],
+    sender_id: &EndpointId,
+    receiver_id: &EndpointId,
 ) -> [u8; 32] {
     let key = hmac::Key::new(hmac::HMAC_SHA256, room_secret);
     let mut ctx = hmac::Context::with_key(&key);
-    ctx.update(b"jam-kyber-auth-v1");
-    ctx.update(sender_cert_sha256);
-    ctx.update(receiver_cert_sha256);
+    ctx.update(b"jam-kyber-iroh-auth-v1");
+    ctx.update(sender_id.as_bytes());
+    ctx.update(receiver_id.as_bytes());
     let tag = ctx.sign();
     let mut out = [0u8; 32];
     out.copy_from_slice(tag.as_ref());
@@ -150,444 +114,250 @@ pub fn compute_peer_auth_tag(
 /// Verifies a channel-bound HMAC-SHA256 proof in constant time.
 pub fn verify_peer_auth_tag(
     room_secret: &[u8; 8],
-    sender_cert_sha256: &[u8; 32],
-    receiver_cert_sha256: &[u8; 32],
+    sender_id: &EndpointId,
+    receiver_id: &EndpointId,
     provided_tag: &[u8; 32],
 ) -> bool {
     let key = hmac::Key::new(hmac::HMAC_SHA256, room_secret);
-    let mut msg = Vec::with_capacity(17 + 64);
-    msg.extend_from_slice(b"jam-kyber-auth-v1");
-    msg.extend_from_slice(sender_cert_sha256);
-    msg.extend_from_slice(receiver_cert_sha256);
+    let mut msg = Vec::with_capacity(22 + 64);
+    msg.extend_from_slice(b"jam-kyber-iroh-auth-v1");
+    msg.extend_from_slice(sender_id.as_bytes());
+    msg.extend_from_slice(receiver_id.as_bytes());
     hmac::verify(&key, &msg, provided_tag).is_ok()
 }
 
-/// Extracts the negotiated peer certificate's SHA-256 fingerprint from an established Quinn connection.
-pub fn extract_peer_cert_sha256(conn: &quinn::Connection) -> Option<[u8; 32]> {
-    let identity = conn.peer_identity()?;
-    let certs = identity
-        .downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>()
-        .ok()?;
-    let leaf = certs.first()?;
-    Some(cert_sha256_bytes(leaf.as_ref()))
+/// Ultra-low-latency QUIC transport config for Audio Datagrams + Control:
+/// tightly caps `datagram_send_buffer_size` to ~6 audio frames (840 B) and matches the 64-slot
+/// receive ring (8960 B) while preserving iroh's multipath hole-punching defaults.
+pub fn build_audio_transport_config() -> QuicTransportConfig {
+    let mut builder = QuicTransportConfig::builder()
+        .datagram_send_buffer_size(AUDIO_DATAGRAM_SEND_BUFFER_BYTES)
+        .datagram_receive_buffer_size(Some(AUDIO_DATAGRAM_RECV_BUFFER_BYTES))
+        .keep_alive_interval(Duration::from_secs(2));
+    if let Ok(idle) = IdleTimeout::try_from(Duration::from_secs(15)) {
+        builder = builder.max_idle_timeout(Some(idle));
+    }
+    builder.build()
 }
 
-/// Extracts the negotiated ALPN protocol bytes from an established Quinn connection.
-pub fn negotiated_alpn(conn: &quinn::Connection) -> Option<Vec<u8>> {
-    let hs = conn.handshake_data()?;
-    let data = hs.downcast::<quinn::crypto::rustls::HandshakeData>().ok()?;
-    data.protocol
+/// Independent QUIC transport config for the dedicated Video connection (`JAM_VIDEO_ALPN`).
+/// Keeps video loss recovery & congestion window completely isolated from audio.
+pub fn build_video_transport_config() -> QuicTransportConfig {
+    let mut builder = QuicTransportConfig::builder()
+        .datagram_receive_buffer_size(None)
+        .max_concurrent_uni_streams(8u32.into())
+        .keep_alive_interval(Duration::from_secs(2));
+    if let Ok(idle) = IdleTimeout::try_from(Duration::from_secs(15)) {
+        builder = builder.max_idle_timeout(Some(idle));
+    }
+    builder.build()
 }
 
-/// Generates a fresh self-signed X.509 certificate for P2P QUIC sessions (dual-stack SANs).
-pub fn generate_self_signed_identity() -> Result<LocalNodeIdentity, NetworkError> {
-    let subject_alt_names = vec![
-        "localhost".to_string(),
-        "127.0.0.1".to_string(),
-        "::1".to_string(),
-        "jam-kyber".to_string(),
-    ];
-    let certified = rcgen::generate_simple_self_signed(subject_alt_names)
-        .map_err(|e| NetworkError::CertGen(e.to_string()))?;
+/// Live path snapshot extracted from an active `iroh::endpoint::Connection`.
+#[derive(Clone, Debug)]
+pub struct SelectedPathSnapshot {
+    pub is_relayed: bool,
+    pub rtt: Duration,
+    pub packets_lost: u64,
+    pub remote_label: String,
+}
 
-    let cert_der = certified.cert.der().clone();
-    let cert_sha256 = cert_sha256_bytes(cert_der.as_ref());
-    let cert_sha256_hex = encode_hex_32(&cert_sha256);
-    let key_der = certified.signing_key.serialize_der();
-    let private_key = rustls::pki_types::PrivateKeyDer::Pkcs8(
-        rustls::pki_types::PrivatePkcs8KeyDer::from(key_der.clone()),
-    );
-
-    Ok(LocalNodeIdentity {
-        cert_chain: vec![cert_der],
-        private_key,
-        key_der,
-        cert_sha256,
-        cert_sha256_hex,
+/// Inspects the currently selected QUIC path on an iroh connection (live Direct IP vs Relay).
+pub fn inspect_selected_path(conn: &Connection) -> Option<SelectedPathSnapshot> {
+    let paths = conn.paths();
+    let selected = paths
+        .iter()
+        .find(|p| p.is_selected())
+        .or_else(|| paths.iter().next())?;
+    let stats = selected.stats();
+    Some(SelectedPathSnapshot {
+        is_relayed: selected.is_relay(),
+        rtt: stats.rtt,
+        packets_lost: stats.lost_packets,
+        remote_label: format!("{:?}", selected.remote_addr()),
     })
 }
 
-/// Custom rustls server certificate verifier supporting exact SHA-256 pinning when a peer
-/// fingerprint is known (Room Signaling or Direct `--cert-hash`), while preserving TLS 1.3
-/// cryptographic signature verification via `ring`.
-#[derive(Debug)]
-struct P2pServerCertVerifier {
-    expected_sha256: Option<[u8; 32]>,
+/// Unified Iroh P2P QUIC node handling all Audio, Video, and Room signaling connections over
+/// automatic NAT traversal (UDP IPv4/IPv6 hole-punching + n0 relays).
+pub struct IrohP2pEndpoint {
+    pub endpoint: Endpoint,
+    pub offline_local: bool,
 }
 
-#[allow(deprecated)]
-impl rustls::client::danger::ServerCertVerifier for P2pServerCertVerifier {
-    fn verify_server_cert(
-        &self,
-        end_entity: &rustls::pki_types::CertificateDer<'_>,
-        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
-        _server_name: &rustls::pki_types::ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: rustls::pki_types::UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        if let Some(expected) = self.expected_sha256 {
-            let actual = cert_sha256_bytes(end_entity.as_ref());
-            if actual != expected {
-                return Err(rustls::Error::InvalidCertificate(
-                    rustls::CertificateError::Other(rustls::OtherError(Arc::new(
-                        std::io::Error::new(
-                            std::io::ErrorKind::PermissionDenied,
-                            "peer TLS certificate SHA-256 fingerprint mismatch",
-                        ),
-                    ))),
-                ));
+impl IrohP2pEndpoint {
+    /// Binds a full Internet-capable Iroh endpoint (n0 public relays + DNS/Pkarr discovery +
+    /// automatic IPv4/IPv6 UDP hole-punching + portmapper).
+    pub async fn bind_online(preferred_port: u16) -> Result<Self, NetworkError> {
+        let alpns = vec![
+            JAM_AUDIO_ALPN.to_vec(),
+            JAM_VIDEO_ALPN.to_vec(),
+            JAM_ROOM_ALPN.to_vec(),
+        ];
+
+        // Try preferred port first; fall back cleanly to OS-assigned ephemeral port if busy.
+        let endpoint = if preferred_port != 0 {
+            let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), preferred_port);
+            let v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), preferred_port);
+            let try_preferred = Endpoint::builder(presets::N0)
+                .alpns(alpns.clone())
+                .transport_config(build_audio_transport_config())
+                .bind_addr(v4)
+                .and_then(|b| b.bind_addr(v6));
+            let preferred_ep = match try_preferred {
+                Ok(b) => b.bind().await.ok(),
+                Err(_) => None,
+            };
+            match preferred_ep {
+                Some(ep) => ep,
+                None => Endpoint::builder(presets::N0)
+                    .alpns(alpns)
+                    .transport_config(build_audio_transport_config())
+                    .bind()
+                    .await
+                    .map_err(|e| NetworkError::Bind(e.to_string()))?,
             }
-        }
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
-        )
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
-        )
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
-}
-
-/// Custom rustls client certificate verifier enabling mTLS certificate exchange so the server
-/// side also receives the dialing peer's verified X.509 certificate in `peer_identity()`.
-/// Mutual room authorization is then enforced via channel-bound HMAC-SHA256 in `PeerHello`/`VideoBind`.
-#[derive(Debug)]
-struct P2pClientCertVerifier;
-
-#[allow(deprecated)]
-impl rustls::server::danger::ClientCertVerifier for P2pClientCertVerifier {
-    fn offer_client_auth(&self) -> bool {
-        true
-    }
-
-    fn client_auth_mandatory(&self) -> bool {
-        // Optional so external kynet clients without a client cert can still interoperate on direct IP;
-        // room sessions verify `peer_identity()` + channel-bound HMAC strictly in PeerHello.
-        false
-    }
-
-    fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
-        &[]
-    }
-
-    fn verify_client_cert(
-        &self,
-        _end_entity: &rustls::pki_types::CertificateDer<'_>,
-        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
-        _now: rustls::pki_types::UnixTime,
-    ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
-        Ok(rustls::server::danger::ClientCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
-        )
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
-        )
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
-}
-
-/// Ultra-low-latency QUIC transport config for Audio Datagrams + Control:
-/// tightly caps `datagram_send_buffer_size` to ~6 audio frames (~840 B) so congestion drops
-/// stale audio instead of queuing ~1 MB!
-fn build_audio_transport_config() -> Arc<quinn::TransportConfig> {
-    let mut transport = quinn::TransportConfig::default();
-    if let Ok(idle) = quinn::IdleTimeout::try_from(Duration::from_secs(15)) {
-        transport.max_idle_timeout(Some(idle));
-    }
-    transport.keep_alive_interval(Some(Duration::from_secs(2)));
-    transport.datagram_send_buffer_size(AUDIO_DATAGRAM_SEND_BUFFER_BYTES);
-    transport.datagram_receive_buffer_size(Some(AUDIO_DATAGRAM_RECV_BUFFER_BYTES));
-    Arc::new(transport)
-}
-
-/// Independent QUIC transport config for the dedicated Video connection (`kymux-video`).
-/// Keeps video loss recovery & congestion window completely isolated from audio.
-fn build_video_transport_config() -> Arc<quinn::TransportConfig> {
-    let mut transport = quinn::TransportConfig::default();
-    if let Ok(idle) = quinn::IdleTimeout::try_from(Duration::from_secs(15)) {
-        transport.max_idle_timeout(Some(idle));
-    }
-    transport.keep_alive_interval(Some(Duration::from_secs(2)));
-    transport.datagram_receive_buffer_size(None);
-    transport.max_concurrent_uni_streams(8u32.into());
-    Arc::new(transport)
-}
-
-#[allow(deprecated)]
-fn build_client_config(
-    identity: &LocalNodeIdentity,
-    alpn: &[u8],
-    expected_sha256: Option<[u8; 32]>,
-    transport: Arc<quinn::TransportConfig>,
-) -> Result<quinn::ClientConfig, NetworkError> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut tls_config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| NetworkError::TlsConfig(e.to_string()))?
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(P2pServerCertVerifier { expected_sha256 }))
-        .with_client_auth_cert(identity.cert_chain.clone(), identity.clone_private_key())
-        .map_err(|e| NetworkError::TlsConfig(e.to_string()))?;
-
-    tls_config.alpn_protocols = vec![alpn.to_vec()];
-    let quic_tls = quinn::crypto::rustls::QuicClientConfig::try_from(tls_config)
-        .map_err(|e| NetworkError::TlsConfig(e.to_string()))?;
-
-    let mut cfg = quinn::ClientConfig::new(Arc::new(quic_tls));
-    cfg.transport_config(transport);
-    Ok(cfg)
-}
-
-#[allow(deprecated)]
-fn build_server_config(identity: &LocalNodeIdentity) -> Result<quinn::ServerConfig, NetworkError> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut tls_config = rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| NetworkError::TlsConfig(e.to_string()))?
-        .with_client_cert_verifier(Arc::new(P2pClientCertVerifier))
-        .with_single_cert(identity.cert_chain.clone(), identity.clone_private_key())
-        .map_err(|e| NetworkError::TlsConfig(e.to_string()))?;
-    // Accept both primary Audio+Control (`kymux`) and dedicated Video (`kymux-video`) connections.
-    tls_config.alpn_protocols = vec![KYMUX_AUDIO_ALPN.to_vec(), KYMUX_VIDEO_ALPN.to_vec()];
-
-    let quic_tls = quinn::crypto::rustls::QuicServerConfig::try_from(tls_config)
-        .map_err(|e| NetworkError::TlsConfig(e.to_string()))?;
-    let mut cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_tls));
-    cfg.transport_config(build_audio_transport_config());
-    Ok(cfg)
-}
-
-/// Unified single-socket dual-stack Kyber QUIC P2P node capable of simultaneously accepting
-/// incoming audio & video connections, dialing outgoing peers with optional TLS cert pinning,
-/// sending NAT hole-punch probes, talking to a Room Code Rendezvous server, and failing over
-/// to UDP Relay.
-pub struct KyberP2pEndpoint {
-    pub endpoint: quinn::Endpoint,
-    pub mux_socket: Arc<MuxUdpSocket>,
-    pub local_addr: SocketAddr,
-    identity: LocalNodeIdentity,
-    sig_bcast: broadcast::Sender<(SocketAddr, Vec<u8>)>,
-}
-
-impl KyberP2pEndpoint {
-    /// Binds a single UDP socket (dual-stack if `[::]:port`) and starts a unified Kyber QUIC endpoint.
-    pub fn bind(addr: SocketAddr) -> Result<Self, NetworkError> {
-        init_kyber_crypto();
-        let identity = generate_self_signed_identity()?;
-        let server_cfg = build_server_config(&identity)?;
-        let default_client_cfg = build_client_config(
-            &identity,
-            KYMUX_AUDIO_ALPN,
-            None,
-            build_audio_transport_config(),
-        )?;
-
-        let (mux_socket, mut sig_rx) = MuxUdpSocket::bind(addr)?;
-        let local_addr = mux_socket.local_addr()?;
-
-        let mut endpoint = quinn::Endpoint::new_with_abstract_socket(
-            quinn::EndpointConfig::default(),
-            Some(server_cfg),
-            mux_socket.clone(),
-            Arc::new(quinn::TokioRuntime),
-        )?;
-        endpoint.set_default_client_config(default_client_cfg);
-
-        let (sig_bcast, _) = broadcast::channel(128);
-        let sig_bcast_fwd = sig_bcast.clone();
-        tokio::spawn(async move {
-            while let Some(item) = sig_rx.recv().await {
-                let _ = sig_bcast_fwd.send(item);
-            }
-        });
+        } else {
+            Endpoint::builder(presets::N0)
+                .alpns(alpns)
+                .transport_config(build_audio_transport_config())
+                .bind()
+                .await
+                .map_err(|e| NetworkError::Bind(e.to_string()))?
+        };
 
         info!(
-            %local_addr,
-            dual_stack_v6 = mux_socket.is_dual_stack_v6(),
-            cert_fp = &identity.cert_sha256_hex[..12],
-            "Kyber P2P multiplexed QUIC endpoint listening"
+            id = %endpoint.id(),
+            sockets = ?endpoint.bound_sockets(),
+            "Iroh P2P endpoint bound (Internet + LAN hole-punching enabled)"
         );
         Ok(Self {
             endpoint,
-            mux_socket,
-            local_addr,
-            identity,
-            sig_bcast,
+            offline_local: false,
         })
     }
 
-    pub fn cert_sha256(&self) -> [u8; 32] {
-        self.identity.cert_sha256
+    /// Binds an offline localhost-only Iroh endpoint (no relays, no DNS) for fast deterministic
+    /// loopback integration tests.
+    pub async fn bind_local_test(ipv6_only: bool) -> Result<Self, NetworkError> {
+        let alpns = vec![
+            JAM_AUDIO_ALPN.to_vec(),
+            JAM_VIDEO_ALPN.to_vec(),
+            JAM_ROOM_ALPN.to_vec(),
+        ];
+        let bind_addr = if ipv6_only {
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0)
+        } else {
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
+        };
+        let endpoint = Endpoint::builder(presets::Minimal)
+            .clear_ip_transports()
+            .relay_mode(RelayMode::Disabled)
+            .clear_address_lookup()
+            .alpns(alpns)
+            .transport_config(build_audio_transport_config())
+            .bind_addr(bind_addr)
+            .map_err(|e| NetworkError::Bind(e.to_string()))?
+            .bind()
+            .await
+            .map_err(|e| NetworkError::Bind(e.to_string()))?;
+
+        Ok(Self {
+            endpoint,
+            offline_local: true,
+        })
     }
 
-    pub fn cert_sha256_hex(&self) -> &str {
-        &self.identity.cert_sha256_hex
+    pub fn id(&self) -> EndpointId {
+        self.endpoint.id()
     }
 
-    /// Subscribes to incoming Room Code signaling packets arriving on this endpoint's UDP socket.
-    pub fn subscribe_signaling(&self) -> broadcast::Receiver<(SocketAddr, Vec<u8>)> {
-        self.sig_bcast.subscribe()
+    /// Returns the endpoint's current address (Ed25519 ID + active Relay URL + direct sockets).
+    pub fn addr(&self) -> EndpointAddr {
+        let mut addr = self.endpoint.addr();
+        // Ensure bound loopback sockets are present in offline localhost tests.
+        if self.offline_local && addr.ip_addrs().next().is_none() {
+            for sock in self.endpoint.bound_sockets() {
+                addr = addr.with_ip_addr(sock);
+            }
+        }
+        addr
     }
 
-    /// Connects the primary Audio+Control (`kymux`) QUIC connection over this exact UDP socket,
-    /// enforcing SHA-256 certificate pinning if `expected_cert_sha256` is provided.
-    /// Returns `(kynet::Connection, remote_cert_sha256)`.
-    pub async fn connect_audio_peer(
-        &self,
-        addr: SocketAddr,
-        expected_cert_sha256: Option<[u8; 32]>,
-    ) -> Result<(Connection, Option<[u8; 32]>), NetworkError> {
-        let client_cfg = build_client_config(
-            &self.identity,
-            KYMUX_AUDIO_ALPN,
-            expected_cert_sha256,
-            build_audio_transport_config(),
-        )?;
+    /// Primary bound UDP port (for UI display / diagnostics).
+    pub fn primary_port(&self) -> u16 {
+        self.endpoint
+            .bound_sockets()
+            .first()
+            .map(|s| s.port())
+            .unwrap_or(0)
+    }
+
+    /// Connects the primary Audio+Control (`JAM_AUDIO_ALPN`) QUIC connection with tight datagram buffers.
+    pub async fn connect_audio_peer(&self, addr: EndpointAddr) -> Result<Connection, NetworkError> {
+        let opts = ConnectOptions::new().with_transport_config(build_audio_transport_config());
         let connecting = self
             .endpoint
-            .connect_with(client_cfg, addr, "localhost")
-            .map_err(|e| ConnectionError(e.to_string()))?;
-
-        let quinn_conn = connecting
+            .connect_with_opts(addr, JAM_AUDIO_ALPN, opts)
             .await
-            .map_err(|e| ConnectionError(e.to_string()))?;
-        let remote_fp = extract_peer_cert_sha256(&quinn_conn);
-        info!(%addr, pinned = expected_cert_sha256.is_some(), "Connected audio+control peer over Kyber QUIC");
-        Ok((Connection::from(quinn_conn), remote_fp))
+            .map_err(|e| NetworkError::Connect(e.to_string()))?;
+        connecting
+            .await
+            .map_err(|e| NetworkError::Connect(e.to_string()))
     }
 
-    /// Connects a dedicated, congestion-isolated Video (`kymux-video`) QUIC connection over the
-    /// exact same UDP socket (and relay virtual address if relayed).
-    pub async fn connect_video_peer(
-        &self,
-        addr: SocketAddr,
-        expected_cert_sha256: Option<[u8; 32]>,
-    ) -> Result<(Connection, Option<[u8; 32]>), NetworkError> {
-        let client_cfg = build_client_config(
-            &self.identity,
-            KYMUX_VIDEO_ALPN,
-            expected_cert_sha256,
-            build_video_transport_config(),
-        )?;
+    /// Connects a separate, congestion-isolated Video (`JAM_VIDEO_ALPN`) QUIC connection.
+    pub async fn connect_video_peer(&self, addr: EndpointAddr) -> Result<Connection, NetworkError> {
+        let opts = ConnectOptions::new().with_transport_config(build_video_transport_config());
         let connecting = self
             .endpoint
-            .connect_with(client_cfg, addr, "localhost")
-            .map_err(|e| ConnectionError(e.to_string()))?;
-
-        let quinn_conn = connecting
+            .connect_with_opts(addr, JAM_VIDEO_ALPN, opts)
             .await
-            .map_err(|e| ConnectionError(e.to_string()))?;
-        let remote_fp = extract_peer_cert_sha256(&quinn_conn);
-        info!(%addr, "Connected dedicated video QUIC channel");
-        Ok((Connection::from(quinn_conn), remote_fp))
+            .map_err(|e| NetworkError::Connect(e.to_string()))?;
+        connecting
+            .await
+            .map_err(|e| NetworkError::Connect(e.to_string()))
     }
 
-    pub fn close(&self) {
-        self.endpoint.close(0u32.into(), b"endpoint closed");
+    /// Connects to the Host's embedded Room Roster coordinator (`JAM_ROOM_ALPN`).
+    pub async fn connect_room_host(&self, addr: EndpointAddr) -> Result<Connection, NetworkError> {
+        self.endpoint
+            .connect(addr, JAM_ROOM_ALPN)
+            .await
+            .map_err(|e| NetworkError::Connect(e.to_string()))
+    }
+
+    pub async fn close(&self) {
+        self.endpoint.close().await;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iroh::SecretKey;
 
     #[test]
-    fn cert_hex_roundtrip_and_channel_bound_hmac_authentication() {
-        let id_a = generate_self_signed_identity().expect("id a");
-        let id_b = generate_self_signed_identity().expect("id b");
-        let id_mitm = generate_self_signed_identity().expect("id mitm");
-
-        assert_eq!(parse_hex_32(&id_a.cert_sha256_hex), Some(id_a.cert_sha256));
+    fn hex_roundtrip_and_channel_bound_hmac_authentication() {
+        let id_a = SecretKey::from_bytes(&[1u8; 32]).public();
+        let id_b = SecretKey::from_bytes(&[2u8; 32]).public();
+        let id_mitm = SecretKey::from_bytes(&[3u8; 32]).public();
 
         let secret = [0xDE, 0xAD, 0xBE, 0xEF, 0x12, 0x34, 0x56, 0x78];
         let wrong_secret = [0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77];
 
-        let tag_a_to_b = compute_peer_auth_tag(&secret, &id_a.cert_sha256, &id_b.cert_sha256);
+        let tag_a_to_b = compute_peer_auth_tag(&secret, &id_a, &id_b);
+        let hex = encode_hex_32(&tag_a_to_b);
+        assert_eq!(parse_hex_32(&hex), Some(tag_a_to_b));
 
-        // Valid mutual verification succeeds.
-        assert!(verify_peer_auth_tag(
-            &secret,
-            &id_a.cert_sha256,
-            &id_b.cert_sha256,
-            &tag_a_to_b
-        ));
-
-        // Wrong room secret fails.
+        assert!(verify_peer_auth_tag(&secret, &id_a, &id_b, &tag_a_to_b));
         assert!(!verify_peer_auth_tag(
             &wrong_secret,
-            &id_a.cert_sha256,
-            &id_b.cert_sha256,
+            &id_a,
+            &id_b,
             &tag_a_to_b
         ));
-
-        // MITM substituting its own TLS certificate fails (channel binding!).
-        assert!(!verify_peer_auth_tag(
-            &secret,
-            &id_mitm.cert_sha256,
-            &id_b.cert_sha256,
-            &tag_a_to_b
-        ));
-        assert!(!verify_peer_auth_tag(
-            &secret,
-            &id_a.cert_sha256,
-            &id_mitm.cert_sha256,
-            &tag_a_to_b
-        ));
+        assert!(!verify_peer_auth_tag(&secret, &id_mitm, &id_b, &tag_a_to_b));
+        assert!(!verify_peer_auth_tag(&secret, &id_a, &id_mitm, &tag_a_to_b));
     }
 }

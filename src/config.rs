@@ -115,6 +115,11 @@ impl AppConfig {
         }
     }
 
+    /// Returns the OS-standard log file path next to `config.json`.
+    pub fn log_file_path() -> Option<PathBuf> {
+        Self::file_path().and_then(|p| p.parent().map(|dir| dir.join("jam-kyber.log")))
+    }
+
     /// Loads config from disk or returns sensible defaults if missing/unreadable.
     pub fn load() -> Self {
         let Some(path) = Self::file_path() else {

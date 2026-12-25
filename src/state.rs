@@ -4,11 +4,17 @@
 //! 3. Video CPU threads (`nokhwa` / `openh264`) — swaps latest RGBA frame into `VideoFrameSlot`.
 //! 4. UI thread (`eframe` / `egui`) — non-blocking `try_lock()` on video slots + atomic controls.
 
-use std::net::SocketAddr;
+use std::collections::VecDeque;
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::path::Path;
 use std::sync::atomic::{
     AtomicBool, AtomicI32, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering,
 };
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Instant;
+
+use iroh::{EndpointAddr, EndpointId};
 
 use crate::audio::jitter::DEFAULT_TARGET_JITTER_FRAMES;
 use crate::config::JitterPreset;
@@ -256,10 +262,12 @@ pub struct PeerHandle {
     pub peer_id: u16,
     /// Remote peer ID advertised in wire headers / Hello exchange.
     pub remote_peer_id: AtomicU16,
-    /// Remote IP:Port address.
-    pub addr: SocketAddr,
-    /// Fallback label (e.g. `127.0.0.1:5001` or `Peer #1`).
+    /// Cryptographically verified Iroh Ed25519 EndpointId of the remote peer.
+    pub endpoint_id: EndpointId,
+    /// Fallback label (e.g. shortened EndpointId or `Peer #1`).
     pub label: String,
+    /// Live selected transport path description (e.g. `Direct [::1]:5001` or `Relay euw1...`).
+    pub active_path: RwLock<String>,
     /// Musician name received over PeerHello / Room signaling.
     pub musician_name: RwLock<String>,
     /// Instrument label received over PeerHello / Room signaling.
@@ -275,7 +283,7 @@ pub struct PeerHandle {
 impl PeerHandle {
     pub fn new(
         peer_id: u16,
-        addr: SocketAddr,
+        endpoint_id: EndpointId,
         label: String,
         default_preset: JitterPreset,
         is_relayed: bool,
@@ -283,14 +291,28 @@ impl PeerHandle {
         Self {
             peer_id,
             remote_peer_id: AtomicU16::new(0),
-            addr,
+            endpoint_id,
             label,
+            active_path: RwLock::new(String::new()),
             musician_name: RwLock::new(String::new()),
             instrument: RwLock::new(String::new()),
             audio_ctrl: Arc::new(PeerAudioControl::with_preset(default_preset)),
             net_stats: Arc::new(PeerNetworkStats::new(is_relayed)),
             video_slot: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn set_active_path(&self, path: String) {
+        if let Ok(mut g) = self.active_path.write() {
+            *g = path;
+        }
+    }
+
+    pub fn active_path(&self) -> String {
+        self.active_path
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 
     pub fn set_identity(&self, name: &str, instrument: &str) {
@@ -390,12 +412,23 @@ pub struct AppSharedState {
     pub active_room_code: RwLock<Option<String>>,
     /// Shareable invite code (`JAM-XXXX-...`) when hosting or joined via self-contained invite.
     pub shareable_invite_code: RwLock<Option<String>>,
+    /// Local Iroh EndpointAddr (Ed25519 ID + Relay URL + direct sockets) once bound.
+    pub local_endpoint_addr: RwLock<Option<EndpointAddr>>,
     pub host_reachability: AtomicU8,
     pub room_server_connected: AtomicBool,
     pub last_status_message: Mutex<String>,
+    /// Start instant for relative timestamps in diagnostic logs.
+    started_at: Instant,
+    /// Bounded in-memory diagnostic log ring buffer (displayed in UI Logs panel & Copy Logs).
+    /// NEVER accessed by RT audio threads.
+    event_logs: Mutex<VecDeque<String>>,
+    /// Optional persistent log file (`jam-kyber.log`) mirroring all diagnostic events.
+    log_file: Mutex<Option<File>>,
     /// Active remote peers (NEVER accessed by RT audio threads).
     pub peers: RwLock<Vec<Arc<PeerHandle>>>,
 }
+
+const MAX_EVENT_LOG_LINES: usize = 250;
 
 impl AppSharedState {
     pub fn new(local_peer_id: u16, listen_port: u16) -> Arc<Self> {
@@ -418,11 +451,83 @@ impl AppSharedState {
             instrument: RwLock::new("Guitar".to_string()),
             active_room_code: RwLock::new(None),
             shareable_invite_code: RwLock::new(None),
+            local_endpoint_addr: RwLock::new(None),
             host_reachability: AtomicU8::new(HostReachability::NotHosting.as_u8()),
             room_server_connected: AtomicBool::new(false),
             last_status_message: Mutex::new("Ready — hardware monitoring active".to_string()),
+            started_at: Instant::now(),
+            event_logs: Mutex::new(VecDeque::with_capacity(MAX_EVENT_LOG_LINES)),
+            log_file: Mutex::new(None),
             peers: RwLock::new(Vec::new()),
         })
+    }
+
+    /// Attaches a persistent log file (rotates any existing log to `.prev.log` once on startup).
+    pub fn attach_log_file(&self, path: &Path) {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if path.exists() {
+            let prev = path.with_extension("prev.log");
+            let _ = std::fs::rename(path, prev);
+        }
+        if let Ok(file) = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(path)
+            && let Ok(mut guard) = self.log_file.lock()
+        {
+            *guard = Some(file);
+        }
+        self.log_event("SYS", format!("Log file: {}", path.display()));
+    }
+
+    /// Records a timestamped diagnostic event to the in-app Logs panel, `tracing`, and log file.
+    /// NEVER call from real-time audio callbacks.
+    pub fn log_event(&self, category: &str, msg: impl AsRef<str>) {
+        let elapsed = self.started_at.elapsed();
+        let secs = elapsed.as_secs();
+        let mins = secs / 60;
+        let rem_secs = secs % 60;
+        let ms = elapsed.subsec_millis();
+        let line = format!(
+            "[+{mins:02}:{rem_secs:02}.{ms:03}] [{category}] {}",
+            msg.as_ref()
+        );
+
+        tracing::info!(target: "jam_kyber::diag", "{line}");
+
+        if let Ok(mut logs) = self.event_logs.lock() {
+            if logs.len() >= MAX_EVENT_LOG_LINES {
+                logs.pop_front();
+            }
+            logs.push_back(line.clone());
+        }
+
+        if let Ok(mut fguard) = self.log_file.lock()
+            && let Some(file) = fguard.as_mut()
+        {
+            let _ = writeln!(file, "{line}");
+            let _ = file.flush();
+        }
+    }
+
+    pub fn logs_snapshot(&self) -> Vec<String> {
+        self.event_logs
+            .lock()
+            .map(|g| g.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn logs_as_text(&self) -> String {
+        self.logs_snapshot().join("\n")
+    }
+
+    pub fn clear_logs(&self) {
+        if let Ok(mut logs) = self.event_logs.lock() {
+            logs.clear();
+        }
     }
 
     pub fn set_local_identity(&self, name: &str, instrument: &str) {
@@ -480,6 +585,16 @@ impl AppSharedState {
             .read()
             .ok()
             .and_then(|g| g.clone())
+    }
+
+    pub fn set_local_endpoint_addr(&self, addr: Option<EndpointAddr>) {
+        if let Ok(mut g) = self.local_endpoint_addr.write() {
+            *g = addr;
+        }
+    }
+
+    pub fn local_endpoint_addr(&self) -> Option<EndpointAddr> {
+        self.local_endpoint_addr.read().ok().and_then(|g| g.clone())
     }
 
     pub fn set_host_reachability(&self, status: HostReachability) {
